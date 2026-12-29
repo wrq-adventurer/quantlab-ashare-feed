@@ -15,11 +15,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from hashlib import file_digest, sha256
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
@@ -487,20 +489,32 @@ def _read_resource(location: str, rel: str, limit: int) -> bytes:
         base = loc if loc.endswith("/") else loc + "/"
         # A single Git ref selects the manifest. Existing release assets stay addressable.
         url = _FEED_INDEX if base == DEFAULT_FEED_URL and rel == "latest.json" else urljoin(base, rel)
-        try:
-            headers = {"User-Agent": HTTP_USER_AGENT}
+        headers = {"User-Agent": HTTP_USER_AGENT, "Connection": "close"}
+        data = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1.0 * attempt)
             try:
-                response = urlopen(Request(url, headers=headers), timeout=30)
+                try:
+                    response = urlopen(Request(url, headers=headers), timeout=30)
+                except HTTPError as exc:
+                    if url != _FEED_INDEX or exc.code != 404:
+                        raise
+                    # The first branch publication may not have happened yet.
+                    exc.close()
+                    response = urlopen(Request(urljoin(base, rel), headers=headers), timeout=30)
+                with response as resp:
+                    data = resp.read(limit + 1)
+                break
             except HTTPError as exc:
-                if url != _FEED_INDEX or exc.code != 404:
-                    raise
-                # The first branch publication may not have happened yet.
-                exc.close()
-                response = urlopen(Request(urljoin(base, rel), headers=headers), timeout=30)
-            with response as resp:
-                data = resp.read(limit + 1)
-        except (HTTPError, URLError, OSError) as exc:
-            raise ValueError(f"无法连接行情更新源：{exc}") from None
+                last_exc = exc
+                if exc.code < 500:
+                    break
+            except (URLError, HTTPException, OSError) as exc:
+                last_exc = exc
+        if data is None:
+            raise ValueError(f"无法连接行情更新源：{last_exc}") from None
         if len(data) > limit:
             raise ValueError("下载的更新文件过大。")
         return data
