@@ -1,0 +1,241 @@
+"""Build and verify A-share reference tables: calendar, benchmarks, universe, and suspensions."""
+from __future__ import annotations
+
+import csv
+from datetime import date, timedelta
+from io import StringIO
+import json
+from math import isfinite
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+import zipfile
+
+from .. import HTTP_USER_AGENT
+from ..core.file_io import write_bytes
+from . import bulk, hithink, hithink_funds
+from .commit import writer
+from .history import History
+from .stocks import is_stock
+from .trading_days import calendar_flags, suspensions as load_suspensions
+
+DEFAULT_BENCHMARKS: tuple[tuple[str, str], ...] = (
+    ("000300.SH", "1.000300"),  # 沪深300（Assayer 默认市场基准）
+    ("000001.SH", "1.000001"),  # 上证指数
+    ("399001.SZ", "0.399001"),  # 深证成指
+    ("000905.SH", "1.000905"),  # 中证500
+    ("399006.SZ", "0.399006"),  # 创业板指
+)
+_EASTMONEY_KLINE = (
+    "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+    "?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56"
+    "&klt=101&fqt=0&beg={beg}&end={end}"
+)
+
+
+def _xshg_sessions(start: str, end: str) -> tuple[str, set[str]]:
+    try:
+        import exchange_calendars
+    except ImportError as exc:
+        raise ValueError("缺少 exchange-calendars 依赖，无法生成 A 股交易日历。") from exc
+    cal = exchange_calendars.get_calendar("XSHG")
+    max_day = cal.last_session.date().isoformat()
+    effective_end = min(end, max_day)
+    return effective_end, {s.date().isoformat() for s in cal.sessions_in_range(start, effective_end)}
+
+
+def _pack_observed_days(root: Path, pack: dict) -> set[str]:
+    feeds = pack["feeds"]
+    top = sorted(feeds, key=lambda c: -feeds[c]["count"])[:20]
+    days: set[str] = set()
+    with zipfile.ZipFile(root / bulk.PACK) as zf:
+        for code in top:
+            for stamp in bulk.packed_rows(zf, code, feeds[code])[:, 0].tolist():
+                s = str(int(stamp))
+                days.add(f"{s[:4]}-{s[4:6]}-{s[6:8]}")
+    return days
+
+
+def _fetch_eastmoney_index(secid: str, start: str, end: str) -> dict[str, tuple[float, float]]:
+    url = _EASTMONEY_KLINE.format(secid=secid, beg=start.replace("-", ""), end=end.replace("-", ""))
+    try:
+        with urlopen(Request(url, headers={"User-Agent": HTTP_USER_AGENT}), timeout=25) as resp:
+            doc = json.loads(resp.read(8_000_000))
+    except (HTTPError, URLError, OSError, ValueError) as exc:
+        raise ValueError(f"无法获取指数历史行情（{secid}）：{exc}") from None
+    klines = (doc.get("data") or {}).get("klines") or []
+    out: dict[str, tuple[float, float]] = {}
+    for row in klines:
+        parts = row.split(",")
+        if len(parts) < 3:
+            continue
+        day = parts[0]
+        o, c = float(parts[1]), float(parts[2])
+        if isfinite(o) and isfinite(c) and o > 0 and c > 0:
+            out[day] = (o, c)
+    return out
+
+
+def _fetch_hithink_index(key: str, code: str, latest: str) -> dict[str, tuple[float, float]]:
+    end_d = date.fromisoformat(latest)
+    try:
+        start_d = end_d.replace(year=end_d.year - 5) + timedelta(days=2)
+    except ValueError:
+        start_d = date(end_d.year - 5, 3, 2)
+    res = hithink_funds.index_history(key, code, start=start_d.isoformat(), end=latest)
+    out: dict[str, tuple[float, float]] = {}
+    for bar in res["bars"]:
+        o, c = bar.get("open"), bar.get("close")
+        if o is not None and c is not None and isfinite(o) and isfinite(c) and o > 0 and c > 0:
+            out[bar["date"]] = (float(o), float(c))
+    return out
+
+
+def _fetch_hithink_list_dates(key: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    offset = 0
+    while True:
+        batch = hithink.list_tickers(key, asset_type="a-share", limit=500, offset=offset)
+        if not batch:
+            break
+        for row in batch:
+            tc = row.get("thscode") or ""
+            ld = row.get("list_date") or ""
+            if "." not in tc or len(ld) != 10:
+                continue
+            num, ex = tc.split(".", 1)
+            code = ex.lower() + num
+            if is_stock(code):
+                out[code] = ld
+        if len(batch) < 500:
+            break
+        offset += 500
+    return out
+
+
+def _csv_bytes(header: list[str], rows) -> bytes:
+    buf = StringIO()
+    out = csv.writer(buf, lineterminator="\n")
+    out.writerow(header)
+    for row in rows:
+        out.writerow(row)
+    return buf.getvalue().encode("utf-8")
+
+
+@writer("ashares")
+def sync_references(root: Path, *, include_benchmarks: bool = True, include_universe: bool = True,
+                    end_year: int | None = None, progress=bulk.silent) -> dict:
+    """Build and verify calendar.csv, benchmarks.csv, universe.csv, and suspensions.csv."""
+    root = Path(root)
+    stocks, pack = bulk.installed(root)
+    if not pack:
+        raise ValueError("本地尚未安装 A 股全市场日线包，请先同步全市场日线。")
+    folder = root / "market" / "ashares"
+    first, latest = pack["first"], pack["latest"]
+    cal_end = date(end_year or (date.fromisoformat(latest).year + 1), 12, 31).isoformat()
+
+    # 1. calendar.csv (authoritative XSHG calendar cross-checked against ashares.qlpack)
+    progress("核对并生成 A 股交易日历 (calendar.csv)", 0, 4)
+    cal_end, open_days = _xshg_sessions(first, cal_end)
+    observed = _pack_observed_days(root, pack)
+    pack_open = {d for d in open_days if first <= d <= latest}
+    if observed != pack_open:
+        diff = sorted(observed ^ pack_open)[:5]
+        raise ValueError(f"XSHG 交易日历与本地日线包存在差异：{diff}")
+    cal_rows = []
+    cur = date.fromisoformat(first)
+    stop_d = date.fromisoformat(cal_end)
+    while cur <= stop_d:
+        iso = cur.isoformat()
+        cal_rows.append((iso, "1" if iso in open_days else "0"))
+        cur += timedelta(days=1)
+    write_bytes(folder / "calendar.csv", _csv_bytes(["date", "is_open"], cal_rows))
+    summary = {
+        "calendar": {"start": first, "end": cal_end, "days": len(cal_rows), "open_days": len(open_days)},
+    }
+
+    key, _, _ = hithink.credentials()
+
+    # 2. benchmarks.csv (HiThink 5y authoritative + Eastmoney 10y cross-verified on overlap)
+    if include_benchmarks:
+        progress("同步并交叉核验市场基准指数 (benchmarks.csv)", 1, 4)
+        bench_rows = []
+        counts = {}
+        for idx_code, secid in DEFAULT_BENCHMARKS:
+            em = _fetch_eastmoney_index(secid, first, latest)
+            ths = {}
+            if key:
+                try:
+                    ths = _fetch_hithink_index(key, idx_code, latest)
+                except hithink.ServiceError:
+                    ths = {}
+            overlap = sorted(set(em) & set(ths))
+            if overlap:
+                max_diff = max(
+                    max(abs(em[d][0] - ths[d][0]), abs(em[d][1] - ths[d][1])) for d in overlap
+                )
+                if max_diff > 0.05:
+                    raise ValueError(f"{idx_code} 历史交叉核验超差（max_diff={max_diff:.4f}）")
+            merged = {**em, **ths}
+            missing_days = sorted(pack_open - set(merged))
+            if missing_days:
+                raise ValueError(f"{idx_code} 缺少 {len(missing_days)} 个交易日点位，首日 {missing_days[0]}")
+            for day in sorted(pack_open):
+                o, c = merged[day]
+                bench_rows.append((day, idx_code, f"{o:.4f}", f"{c:.4f}"))
+            counts[idx_code] = len(pack_open)
+        bench_rows.sort(key=lambda r: (r[0], r[1]))
+        write_bytes(folder / "benchmarks.csv", _csv_bytes(["date", "code", "open", "close"], bench_rows))
+        summary["benchmarks"] = {"indices": counts, "rows": len(bench_rows), "start": first, "end": latest}
+
+    # 3 & 4. universe.csv (real HiThink list_date) + suspensions.csv (verified post-IPO non-trading days)
+    if include_universe:
+        if not key:
+            raise ValueError("生成 universe.csv 需要同花顺 API Key（用于拉取真实上市日期 list_date）。")
+        progress("拉取同花顺 A 股上市日期 (universe.csv)", 2, 4)
+        list_dates = _fetch_hithink_list_dates(key)
+        feeds = pack["feeds"]
+        missing_meta = sorted(c for c in feeds if c not in list_dates)
+        if missing_meta:
+            raise ValueError(f"同花顺基础名录缺少 {len(missing_meta)} 只在库股票上市日期（如 {missing_meta[0]}）")
+
+        universe_rows = []
+        for code in sorted(feeds):
+            ld = list_dates[code]
+            universe_rows.append((code, ld, ld, "list", ""))
+        write_bytes(
+            folder / "universe.csv",
+            _csv_bytes(["symbol", "effective", "known_at", "event", "value"], universe_rows),
+        )
+
+        progress("扫描并生成全市场停牌日表 (suspensions.csv)", 3, 4)
+        pack_stamps = sorted(int(d.replace("-", "")) for d in pack_open)
+        susp_rows = []
+        with zipfile.ZipFile(root / bulk.PACK) as zf:
+            for code in sorted(feeds):
+                meta = feeds[code]
+                rows = bulk.packed_rows(zf, code, meta)
+                obs = set(rows[:, 0].tolist())
+                ld_int = int(list_dates[code].replace("-", ""))
+                if int(rows[0, 0]) < ld_int:
+                    raise ValueError(f"{code} 日线早于上市日期 {list_dates[code]}")
+                eff_start = max(pack_stamps[0], ld_int)
+                for st in pack_stamps:
+                    if st >= eff_start and st not in obs:
+                        s = str(st)
+                        susp_rows.append((code, f"{s[:4]}-{s[4:6]}-{s[6:8]}"))
+        write_bytes(folder / "suspensions.csv", _csv_bytes(["symbol", "date"], susp_rows))
+        summary["universe"] = {"stocks": len(universe_rows), "note": "active_listings_only"}
+        summary["suspensions"] = {"stock_days": len(susp_rows), "start": first, "end": latest}
+
+    # Final strict self-verification using Assayer's own readers!
+    progress("核验四张参考表完整性", 4, 4)
+    flags = calendar_flags(root)
+    assert flags is not None and len(flags) == len(cal_rows)
+    hist = History(root, prices=True)
+    if include_benchmarks:
+        assert (latest, "000300.SH") in hist.quotes
+    if include_universe:
+        assert len(hist.events) == len(feeds)
+        _ = load_suspensions(root, first, latest, set(feeds))
+    return summary

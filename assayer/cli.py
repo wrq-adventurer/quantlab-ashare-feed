@@ -18,6 +18,7 @@ _HELP = f"""{APP_NAME} {__version__} — A 股 / 港美股量化策略工作台�
   assayer reproduce <args...>       离线核验并复跑已结案复现包（.assayer）
   assayer import-cn                 从本地新浪原始文件重建固定样例快照
   assayer sync-global [args...]     港美股（恒指95+美股/ETF）每日增量同步
+  assayer sync-references [args...] 生成并核验 A 股交易日历、基准指数、上市日与停牌参考表
   assayer publish-ashare [args...]  开发者 A 股每日增量行情与复权因子发布
 
 兼容参数:
@@ -166,6 +167,36 @@ def _dispatch(command: str, rest: list[str]) -> int:
         return 0
     if command == "sync-global":
         return sync_global(rest)
+    if command == "sync-references":
+        from .market.references import sync_references
+
+        parser = argparse.ArgumentParser(
+            prog="assayer sync-references",
+            description=f"{APP_NAME} A 股参考表（交易日历 / 基准指数 / 上市日期 / 停牌日）生成与核验",
+        )
+        parser.add_argument("--workspace", default=str(ROOT), help="工作区目录（默认 workspace）")
+        parser.add_argument("--no-benchmarks", action="store_true", help="跳过 benchmarks.csv 同步")
+        parser.add_argument("--no-universe", action="store_true", help="跳过 universe.csv 与 suspensions.csv 同步")
+        args = parser.parse_args(rest)
+        try:
+            info = sync_references(
+                Path(args.workspace),
+                include_benchmarks=not args.no_benchmarks,
+                include_universe=not args.no_universe,
+                progress=_print_progress,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"\n参考表生成失败：{exc}", file=sys.stderr)
+            return 1
+        cal = info["calendar"]
+        print(f"交易日历：{cal['start']}..{cal['end']}（{cal['open_days']:,} 个开市日 / 共 {cal['days']:,} 自然日）")
+        if "benchmarks" in info:
+            bm = info["benchmarks"]
+            print(f"基准指数：{len(bm['indices'])} 条指数 · {bm['rows']:,} 行（{bm['start']}..{bm['end']}）")
+        if "universe" in info:
+            print(f"上市名录：{info['universe']['stocks']:,} 只在市 A 股（真实 list_date）")
+            print(f"停牌记录：{info['suspensions']['stock_days']:,} 条停牌股日")
+        return 0
     if command == "publish-ashare":
         return publish_ashare(rest)
     print(f"未知子命令：{command}\n\n{_HELP}", file=sys.stderr)

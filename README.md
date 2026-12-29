@@ -25,6 +25,7 @@ uv venv --python 3.13 .venv
 .\.venv\Scripts\assayer.exe admin --help     # OOS 管理员服务与维护 CLI
 .\.venv\Scripts\assayer.exe reproduce --help # 离线结案复现包校验与复跑
 .\.venv\Scripts\assayer.exe sync-global      # 港美股日线及盘中增量同步
+.\.venv\Scripts\assayer.exe sync-references  # 生成并核验 A 股交易日历、基准指数、上市日与停牌表
 .\.venv\Scripts\assayer.exe publish-ashare   # 开发者 A 股每日增量发布
 ```
 

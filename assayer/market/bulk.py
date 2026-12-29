@@ -347,9 +347,9 @@ def read_rows(root, code, meta):
     return layout(meta["source"])[0].iter_unpack(verified_daily_bytes(root, code, meta))
 
 
-def check_sessions(root, path, stocks, index, after, stop):
+def check_sessions(root, path, stocks, index, after, stop, *, strict=None):
     from .history import SessionCheck
-    coverage = SessionCheck(root, after, index["latest"], stocks)
+    coverage = SessionCheck(root, after, index["latest"], stocks, strict=strict)
     with zipfile.ZipFile(path) as archive:
         for code in stocks:
             check_cancel(stop)

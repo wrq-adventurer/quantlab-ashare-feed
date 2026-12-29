@@ -83,14 +83,17 @@ def _open_days(root, start, end):
 
 class SessionCheck:
     """Per-security coverage for an exclusive baseline and an inclusive final date."""
-    def __init__(self, root, after, latest, codes):
+    def __init__(self, root, after, latest, codes, *, strict=None):
         start = (date.fromisoformat(after) + timedelta(days=1)).isoformat()
         self.days = _open_days(root, start, latest)
         self.after, self.latest = stamp(after), latest
         self.halted = suspensions(root, start, latest, codes) if root else {}
         self.history = History(root, prices=False) if root else None
         folder = Path(root) / "market" / "ashares" if root else None
-        self.strict = bool(folder and ((folder / "suspensions.csv").is_file() or (folder / "universe.csv").is_file()))
+        if strict is None:
+            self.strict = bool(folder and ((folder / "suspensions.csv").is_file() or (folder / "universe.csv").is_file()))
+        else:
+            self.strict = bool(strict)
 
     def check(self, code, rows):
         halted = self.halted.get(code, set())

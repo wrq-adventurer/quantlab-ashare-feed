@@ -253,6 +253,7 @@ def _merge(root, stage, base, downloads, verify_after, progress, stop):
     """Merge the checked chain, matching each download to its manifest entry."""
     merged_delta = {}
     after = stamp(base["latest"])
+    has_evidence = False
     for path, item in downloads:
         bulk.check_cancel(stop)
         try:
@@ -261,6 +262,8 @@ def _merge(root, stage, base, downloads, verify_after, progress, stop):
             raise ValueError("增量补丁压缩包损坏。") from exc
         if any(item[k] != meta[k] for k in ("date", "from_date", "stock_count", "row_count") if k in item):
             raise ValueError("补丁内的日期或记录数与更新清单不一致。")
+        if meta.get("halts") or meta.get("listings"):
+            has_evidence = True
         _stage_sessions(stage, meta, parse_directory(directory), base["latest"])
         for code, arr in rows_by_code.items():
             delta = arr[arr[:, 0] > after]
@@ -272,7 +275,7 @@ def _merge(root, stage, base, downloads, verify_after, progress, stop):
     lost = [c for c, m in base["feeds"].items() if c not in stocks and stamp(m["end"]) >= lower]
     if lost:
         raise ValueError(f"增量名录缺少已有历史的股票 {lost[0]}，已保留原有行情")
-    coverage = SessionCheck(stage, verify_after, latest, stocks)
+    coverage = SessionCheck(stage, verify_after, latest, stocks, strict=has_evidence)
     all_codes = sorted(stocks)
     entries = {}
     staged = stage / bulk.PACK
@@ -577,7 +580,7 @@ def sync_from_feed(root: Path, feed_url: str | None = None,
                                       or feed["adjustments"].get("price_date") != remote_latest):
             raise ValueError("复权因子未绑定本次行情截止日，已停止更新。")
     elif verify_after < local_latest:
-        bulk.check_sessions(root, root / bulk.PACK, stocks, current, verify_after, stop)
+        bulk.check_sessions(root, root / bulk.PACK, stocks, current, verify_after, stop, strict=False)
 
     with bulk.stage_update(root, progress, stop) as stage:
         downloaded = []

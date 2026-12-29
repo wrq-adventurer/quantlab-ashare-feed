@@ -1,5 +1,6 @@
 """Symbols, normalized quotes and the on-disk HK/US price store."""
 from collections import Counter
+from collections.abc import Mapping
 import csv
 from dataclasses import dataclass
 from datetime import date, datetime, timezone, timedelta
@@ -139,7 +140,7 @@ def normalize_global(raw):
 def check_yf_symbol(expected, *identities):
     """Provider codes are literal tickers. Never resolve a provider value as a company name."""
     for identity in identities:
-        if isinstance(identity, dict):
+        if isinstance(identity, Mapping):
             check_yf_symbol(expected, identity.get("symbol"), identity.get("ticker"))
             continue
         if identity is None:
@@ -271,9 +272,40 @@ def verified_global_digest(root, code, period, meta):
 def _session_slots(region, day, period):
     """Valid starts and ends share the same grid in storage, sync and replay."""
     from .series import MINUTES
+    windows = _session_windows(region, day)
+    if region == "HK" and period == "1h":
+        # Yahoo Finance anchors HK 1h bars to 09:30 (full day: 09:30..15:30; half day: 09:30, 10:30).
+        opening, morning_close = windows[0]
+        if len(windows) == 1:
+            slots = {}
+            cur = opening
+            while cur + timedelta(hours=1) <= morning_close:
+                slots[cur] = cur + timedelta(hours=1)
+                cur += timedelta(hours=1)
+            return slots
+        closing = windows[-1][1]
+        slots = {}
+        cur = opening
+        while cur < closing:
+            if cur < morning_close < cur + timedelta(hours=1):
+                slots[cur] = morning_close
+            else:
+                slots[cur] = min(cur + timedelta(hours=1), closing)
+            cur += timedelta(hours=1)
+        return slots
+    if region == "US" and period == "1h":
+        opening, closing = windows[0]
+        if closing - opening < timedelta(hours=6):
+            # Yahoo Finance omits the trailing half-hour 1h bar on NYSE/NASDAQ early-close days (13:00 ET).
+            slots = {}
+            cur = opening
+            while cur + timedelta(hours=1) <= closing:
+                slots[cur] = cur + timedelta(hours=1)
+                cur += timedelta(hours=1)
+            return slots
     step = timedelta(minutes=MINUTES[period])
     slots = {}
-    for start, close in _session_windows(region, day):
+    for start, close in windows:
         while start < close:
             end = min(start + step, close)
             slots[start] = end
@@ -436,6 +468,11 @@ def _df_to_bars(item, df, period="1d"):
                 start = stamp.replace(tzinfo=zone) if stamp.tzinfo is None else stamp.astimezone(zone)
                 if start.second or start.microsecond or getattr(ts, "nanosecond", 0):
                     raise ValueError("分钟线时间未对齐。")
+                if item.region == "HK":
+                    day_windows = _session_windows("HK", start.date().isoformat())
+                    # Skip HKEX post-session boundary/CAS prints (12:00 lunch close, 16:00..16:15 CAS).
+                    if any(w_close <= start < w_close + timedelta(minutes=15) for _, w_close in day_windows):
+                        continue
                 end = _bar_end(item.region, start, period)
             if start in bars:
                 raise ValueError("行情时间重复。")
@@ -556,7 +593,10 @@ def _merge_intraday_bars(root, item, iv, df, *, observed_at=None):
     new_bars = _df_to_bars(item, df, iv)
     if not new_bars:
         return None
-    by_ts = {b.time: b for b in global_candles(root, item.code, iv)}
+    try:
+        by_ts = {b.time: b for b in global_candles(root, item.code, iv)}
+    except ValueError:
+        return None  # Corrupt/legacy CSV triggers full-window rebuild in caller.
     for bar in new_bars:
         old = by_ts.get(bar.time)
         if old and abs(old.close - bar.close) > 1:

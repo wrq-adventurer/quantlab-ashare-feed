@@ -3,7 +3,7 @@ from .. import APP_NAME
 from ..market.adjust import DESCRIPTIONS as ADJ_DESCRIPTIONS
 from ..market.bulk import provider_name
 from .charts import (
-    ACTIVE, AXIS, BASE, BOLD, BUTTON, GOLD, GREEN, LINE, MUTED, WHITE, chart, fit, pair, samples, txt,
+    ACTIVE, AXIS, BASE, BOLD, BUTTON, GOLD, GREEN, LINE, MUTED, WHITE, chart, fit, pair, price, samples, txt,
 )
 from ..market.global_market import global_candles, to_yf_symbol
 from .screen import rule

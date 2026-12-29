@@ -104,15 +104,31 @@ def batch_import_global_intraday(root, codes, *, intervals=GLOBAL_NATIVE_INTRADA
     done = 0
     updated_codes: dict[str, tuple[GlobalStock, dict]] = {}
 
+    def _apply_one(it, iv, sub, per, full_per):
+        if incremental:
+            res = _merge_intraday_bars(root, it, iv, sub, observed_at=observed_at)
+            if res is None and sub is not None and not sub.empty:
+                if per != full_per:
+                    full = dl([it.yf_symbol], full_per, iv)
+                    frame = _extract_ticker_df(full, it.yf_symbol, 1)
+                else:
+                    frame = sub
+                res = write_bars(root, it, _df_to_bars(it, frame, iv), period=iv, observed_at=observed_at)
+        else:
+            res = write_bars(root, it, _df_to_bars(it, sub, iv), period=iv, observed_at=observed_at)
+        return res
+
     for iv in active_ivs:
         if stop is not None and stop.is_set():
             break
         full_per = f"{INTRADAY_DAYS[iv]}d"
         per = "5d" if incremental and not repair else full_per
-        for start in range(0, len(items), chunk_size):
+        step = min(chunk_size, 10 if iv in ("1m", "5m") else 15)
+        retry_items: list[GlobalStock] = []
+        for start in range(0, len(items), step):
             if stop is not None and stop.is_set():
                 break
-            batch = items[start:start + chunk_size]
+            batch = items[start:start + step]
             tickers = [it.yf_symbol for it in batch]
             if progress:
                 progress(f"同步 {iv} 分钟线 {start + 1}–{min(start + len(batch), len(items))}/{len(items)}",
@@ -120,28 +136,36 @@ def batch_import_global_intraday(root, codes, *, intervals=GLOBAL_NATIVE_INTRADA
             try:
                 raw = dl(tickers, per, iv)
             except Exception:
+                retry_items.extend(batch)
                 done += len(batch)
                 continue
             for it in batch:
                 done += 1
                 try:
                     sub = _extract_ticker_df(raw, it.yf_symbol, len(batch))
-                    if incremental:
-                        res = _merge_intraday_bars(root, it, iv, sub, observed_at=observed_at)
-                        if res is None and per != full_per and sub is not None and not sub.empty:
-                            full = dl([it.yf_symbol], full_per, iv)
-                            frame = _extract_ticker_df(full, it.yf_symbol, 1)
-                            res = write_bars(root, it, _df_to_bars(it, frame, iv), period=iv, observed_at=observed_at)
-                    else:
-                        bars = _df_to_bars(it, sub, iv)
-                        res = write_bars(root, it, bars, period=iv, observed_at=observed_at)
+                    res = _apply_one(it, iv, sub, per, full_per)
                     if res:
                         resolved, _meta = res
                         updated_codes[resolved.code] = (resolved, global_metadata(root, resolved.code).get("1d") or _meta)
+                    else:
+                        retry_items.append(it)
                 except Exception:
-                    continue
+                    retry_items.append(it)
             if progress:
                 progress(f"{iv} 分钟线已完成 {min(start + len(batch), len(items))}/{len(items)}", done, total_steps)
+        # Retry any tickers missed due to transient batch throttling individually.
+        for it in retry_items:
+            if stop is not None and stop.is_set():
+                break
+            try:
+                raw = dl([it.yf_symbol], full_per, iv)
+                sub = _extract_ticker_df(raw, it.yf_symbol, 1)
+                res = _apply_one(it, iv, sub, full_per, full_per)
+                if res:
+                    resolved, _meta = res
+                    updated_codes[resolved.code] = (resolved, global_metadata(root, resolved.code).get("1d") or _meta)
+            except Exception:
+                continue
     return list(updated_codes.values())
 
 
