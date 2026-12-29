@@ -41,10 +41,23 @@ const DEFAULT_PLAN: PlanConfig = {
   exposure: 50,
 };
 
+const VALID_TABS: readonly NavTab[] = ["market", "studio", "lab", "compare", "history", "oos"];
+
+function readHashTab(): NavTab {
+  const raw = window.location.hash.replace(/^#\/?/, "") as NavTab;
+  return VALID_TABS.includes(raw) ? raw : "market";
+}
+
 export function App() {
   const [boot, setBoot] = useState<BootstrapData | null>(null);
   const [bootErr, setBootErr] = useState("");
-  const [tab, setTab] = useState<NavTab>("market");
+  const [tab, setTabState] = useState<NavTab>(readHashTab);
+  const setTab = useCallback((next: NavTab) => {
+    setTabState(next);
+    if (window.location.hash !== `#${next}`) {
+      window.history.replaceState(null, "", `#${next}`);
+    }
+  }, []);
   const [plan, setPlan] = useState<PlanConfig>(DEFAULT_PLAN);
   const [activeTape, setActiveTape] = useState<TapeData | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
@@ -86,6 +99,12 @@ export function App() {
     } catch (err) {
       setBootErr(err instanceof Error ? err.message : "无法连接到 Assayer 本地后端");
     }
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setTabState(readHashTab());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
   useEffect(() => {
