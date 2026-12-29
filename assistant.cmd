@@ -2,7 +2,7 @@
 setlocal
 title Assayer
 pushd "%~dp0"
-".venv\Scripts\python.exe" -X utf8 -B -m replay --assistant
+".venv\Scripts\python.exe" -X utf8 -B -m assayer assistant
 if errorlevel 1 pause
 popd
 endlocal
