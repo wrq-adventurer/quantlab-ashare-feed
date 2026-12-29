@@ -2,7 +2,7 @@
   "format": "quantlab-cn-feed-v1",
   "market": "ashare",
   "latest": "2026-12-28",
-  "updated_at": "2026-12-29T13:03:48+08:00",
+  "updated_at": "2026-12-29T14:36:56+08:00",
   "baseline": {
     "date": "2026-12-15"
   },
@@ -80,5 +80,23 @@
     "size": 291516,
     "sha256": "e02a4c1e7464b3c714238b94862090b42700b7152456de9f2cb6ebdb56afb11e",
     "file": "ashare-adjustments-e02a4c1e7464b3c714238b94862090b42700b7152456de9f2cb6ebdb56afb11e.json.gz"
+  },
+  "benchmarks": {
+    "format": "assayer-cn-benchmarks-v1",
+    "indices": [
+      "000001.SH",
+      "000300.SH",
+      "000905.SH",
+      "399001.SZ",
+      "399006.SZ"
+    ],
+    "rows": 12140,
+    "start": "2016-12-28",
+    "end": "2026-12-28",
+    "csv_sha256": "b9fbed2993c3cb6b0912e2ba4cb900953ee034d14584f95e19a09905898d7455",
+    "size": 131198,
+    "sha256": "6c16bc096036667f754fccb92a8ce2ecfd856e7ee1299f1088cbf156b7d96c11",
+    "price_date": "2026-12-28",
+    "file": "ashare-benchmarks-6c16bc096036667f754fccb92a8ce2ecfd856e7ee1299f1088cbf156b7d96c11.csv.gz"
   }
 }
