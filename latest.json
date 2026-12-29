@@ -2,7 +2,7 @@
   "format": "quantlab-cn-feed-v1",
   "market": "ashare",
   "latest": "2026-12-28",
-  "updated_at": "2026-12-29T14:36:56+08:00",
+  "updated_at": "2026-12-29T14:49:06+08:00",
   "baseline": {
     "date": "2026-12-15"
   },
@@ -72,14 +72,14 @@
     }
   ],
   "adjustments": {
-    "updated_at": "2026-12-29T13:03:46+08:00",
+    "updated_at": "2026-12-29T14:49:04+08:00",
     "stock_count": 5446,
     "event_count": 57973,
     "format": "assayer-cn-adj-v1",
     "price_date": "2026-12-28",
     "size": 291516,
-    "sha256": "e02a4c1e7464b3c714238b94862090b42700b7152456de9f2cb6ebdb56afb11e",
-    "file": "ashare-adjustments-e02a4c1e7464b3c714238b94862090b42700b7152456de9f2cb6ebdb56afb11e.json.gz"
+    "sha256": "517cd91929dc43a1d0570ad92a0805e0fa2167e6de8324f387fc44fa2b679835",
+    "file": "ashare-adjustments-517cd91929dc43a1d0570ad92a0805e0fa2167e6de8324f387fc44fa2b679835.json.gz"
   },
   "benchmarks": {
     "format": "assayer-cn-benchmarks-v1",
