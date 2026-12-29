@@ -1,0 +1,84 @@
+{
+  "format": "quantlab-cn-feed-v1",
+  "market": "ashare",
+  "latest": "2026-12-28",
+  "updated_at": "2026-12-29T12:08:08+08:00",
+  "baseline": {
+    "date": "2026-12-15"
+  },
+  "patches": [
+    {
+      "date": "2026-12-17",
+      "from_date": "2026-12-15",
+      "file": "ashare-2026-12-17.qlpatch",
+      "size": 286577,
+      "sha256": "7caade8bfe0c617c7304b9da59f55a65635befc9ba7be7dc6b4af1a00385ce9a",
+      "stock_count": 5576,
+      "row_count": 11151
+    },
+    {
+      "date": "2026-12-18",
+      "from_date": "2026-12-17",
+      "file": "ashare-2026-12-18.qlpatch",
+      "size": 209686,
+      "sha256": "0c7c1c1a29701fd1541dff4cb7c5349b4c4012a360d53936fb932a80f3ca472c",
+      "stock_count": 5577,
+      "row_count": 5577
+    },
+    {
+      "date": "2026-12-21",
+      "from_date": "2026-12-18",
+      "file": "ashare-2026-12-21.qlpatch",
+      "size": 209360,
+      "sha256": "68ba78161d497159a9319df7f4cb4960fbc8d2b50b1235d9f6a34811e5ce4e76",
+      "stock_count": 5574,
+      "row_count": 5574
+    },
+    {
+      "date": "2026-12-22",
+      "from_date": "2026-12-21",
+      "file": "ashare-2026-12-22.qlpatch",
+      "size": 208783,
+      "sha256": "88fd8c70ab53e5c01dc8113138326f7eb5723ba4cfddf67d6091654c757ca147",
+      "stock_count": 5574,
+      "row_count": 5574
+    },
+    {
+      "date": "2026-12-23",
+      "from_date": "2026-12-22",
+      "file": "ashare-2026-12-23.qlpatch",
+      "size": 209167,
+      "sha256": "5b253ea33f8242b92ba14bfb86d26ac751065cfb824ff4a0580594874815936f",
+      "stock_count": 5574,
+      "row_count": 5574
+    },
+    {
+      "date": "2026-12-25",
+      "from_date": "2026-12-23",
+      "file": "ashare-2026-12-25.qlpatch",
+      "size": 286000,
+      "sha256": "4087033116254cb6f1bafd6bf238d108461424f91347350440d123a033b083b5",
+      "stock_count": 5577,
+      "row_count": 11148
+    },
+    {
+      "date": "2026-12-28",
+      "from_date": "2026-12-25",
+      "file": "ashare-2026-12-28.qlpatch",
+      "size": 209635,
+      "sha256": "c6dcf865f28279a1db29aa5920b88740f2d1311808a48fd01ec539adabd41837",
+      "stock_count": 5574,
+      "row_count": 5574
+    }
+  ],
+  "adjustments": {
+    "updated_at": "2026-12-29T12:08:07+08:00",
+    "stock_count": 5422,
+    "event_count": 57672,
+    "format": "assayer-cn-adj-v1",
+    "price_date": "2026-12-28",
+    "size": 290053,
+    "sha256": "707fd5d28e71d54f4207baf6c757a1617f6468a2481189591497c92dca54e65a",
+    "file": "ashare-adjustments-707fd5d28e71d54f4207baf6c757a1617f6468a2481189591497c92dca54e65a.json.gz"
+  }
+}
