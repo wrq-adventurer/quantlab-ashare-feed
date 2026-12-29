@@ -305,6 +305,42 @@ def check_history(previous, incoming, latest):
             raise ValueError(f"复权因子缺少 {code} 在 {bulk.day_string(min(missing))} 的公司行动，请核对来源。")
 
 
+def merge_archives(previous_blob: bytes, incoming_blob: bytes, latest: str) -> bytes:
+    """Carry forward verified historical events if an upstream dump drops a small shard."""
+    prev_events, _ = _decode_archive(previous_blob)
+    inc_events, inc_info = _decode_archive(incoming_blob)
+    if prev_events and len(inc_events) < len(prev_events) * 0.95:
+        raise ValueError(f"新复权因子覆盖股数骤降（{len(inc_events)} / {len(prev_events)}），已停止合并。")
+    merged: dict[str, list[list[float | int]]] = {}
+    event_count = 0
+    for code in sorted(prev_events.keys() | inc_events.keys()):
+        inc_list = list(inc_events.get(code, ()))
+        inc_counts = Counter(e[0] for e in inc_list)
+        prev_list = list(prev_events.get(code, ()))
+        combined = [list(e) for e in inc_list]
+        carried = Counter()
+        for ev in prev_list:
+            day = ev[0]
+            if carried[day] + inc_counts[day] < sum(1 for x in prev_list if x[0] == day):
+                combined.append(list(ev))
+                carried[day] += 1
+        combined.sort(key=lambda row: row[0])
+        merged[code] = combined
+        event_count += len(combined)
+    payload = {
+        "format": ADJ_FORMAT,
+        "source": ADJ_URL,
+        "updated_at": inc_info["updated_at"],
+        "stock_count": len(merged),
+        "event_count": event_count,
+        "events": merged,
+    }
+    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    blob = gzip.compress(raw_bytes, compresslevel=6, mtime=0)
+    validate_archive(blob, previous=previous_blob, latest=latest)
+    return blob
+
+
 def _store_archive(path, blob):
     # Only installation and the publisher write files. Frozen workers read them.
     from .file_io import write_bytes

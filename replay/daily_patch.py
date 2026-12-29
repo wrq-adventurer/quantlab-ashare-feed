@@ -352,6 +352,8 @@ def _factor_asset(path, folder, latest, previous):
     with Path(path).open("rb") as source:
         blob = source.read(adjust.MAX_ADJ_BYTES + 1)
     old = _download(str(folder.parent), previous, adjust.MAX_ADJ_BYTES) if previous else None
+    if old is not None:
+        blob = adjust.merge_archives(old, blob, latest)
     info = adjust.validate_archive(blob, previous=old, latest=latest)
     if not info["event_count"]:
         raise ValueError("复权因子事件表为空，已停止发布。")
