@@ -98,6 +98,96 @@ def _fetch_eastmoney_index(secid: str, start: str, end: str, *, retries: int = 4
     return out
 
 
+def _tencent_code(secid: str) -> str:
+    market, _, code = secid.partition(".")
+    return ("sh" if market == "1" else "sz") + code
+
+
+def _fetch_tencent_index(secid: str, start: str, end: str) -> dict[str, tuple[float, float]]:
+    """Tencent ifzq daily bars, paged in 2-year chunks (640-bar cap per call)."""
+    code = _tencent_code(secid)
+    out: dict[str, tuple[float, float]] = {}
+    cur = date.fromisoformat(start)
+    stop = date.fromisoformat(end)
+    while cur <= stop:
+        chunk_end = min(stop, cur + timedelta(days=729))
+        url = (
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+            f"?param={code},day,{cur.isoformat()},{chunk_end.isoformat()},640,qfq"
+        )
+        last_exc: Exception | None = None
+        rows = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1.5 * attempt)
+            try:
+                with urlopen(Request(url, headers={"User-Agent": HTTP_USER_AGENT}), timeout=25) as resp:
+                    doc = json.loads(resp.read(8_000_000))
+                node = (doc.get("data") or {}).get(code) or {}
+                rows = node.get("qfqday") or node.get("day") or []
+                break
+            except (HTTPError, URLError, HTTPException, OSError, ValueError) as exc:
+                last_exc = exc
+        if rows is None:
+            raise ValueError(f"无法获取指数历史行情（{secid}，腾讯源）：{last_exc}") from None
+        for row in rows:
+            if len(row) < 3:
+                continue
+            day = str(row[0])
+            o, c = float(row[1]), float(row[2])
+            if isfinite(o) and isfinite(c) and o > 0 and c > 0 and start <= day <= end:
+                out[day] = (o, c)
+        cur = chunk_end + timedelta(days=1)
+    if not out:
+        raise ValueError(f"无法获取指数历史行情（{secid}，腾讯源返回为空）")
+    return out
+
+
+def _fetch_sina_index(secid: str, start: str, end: str) -> dict[str, tuple[float, float]]:
+    code = _tencent_code(secid)
+    url = (
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+        f"CN_MarketData.getKLineData?symbol={code}&scale=240&ma=no&datalen=3000"
+    )
+    last_exc: Exception | None = None
+    rows = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(1.5 * attempt)
+        try:
+            with urlopen(Request(url, headers={"User-Agent": HTTP_USER_AGENT}), timeout=25) as resp:
+                rows = json.loads(resp.read(8_000_000))
+            break
+        except (HTTPError, URLError, HTTPException, OSError, ValueError) as exc:
+            last_exc = exc
+    if not rows:
+        raise ValueError(f"无法获取指数历史行情（{secid}，新浪源）：{last_exc}") from None
+    out: dict[str, tuple[float, float]] = {}
+    for row in rows:
+        day = str(row.get("day") or "")
+        o, c = float(row["open"]), float(row["close"])
+        if isfinite(o) and isfinite(c) and o > 0 and c > 0 and start <= day <= end:
+            out[day] = (o, c)
+    if not out:
+        raise ValueError(f"无法获取指数历史行情（{secid}，新浪源返回为空）")
+    return out
+
+
+def _fetch_public_index(secid: str, start: str, end: str) -> dict[str, tuple[float, float]]:
+    """Eastmoney first; Tencent/Sina fallback (Eastmoney drops some runner IPs)."""
+    errors = []
+    for fetch in (
+        lambda a, b, c: _fetch_eastmoney_index(a, b, c, retries=2),
+        _fetch_tencent_index,
+        _fetch_sina_index,
+    ):
+        try:
+            return fetch(secid, start, end)
+        except ValueError as exc:
+            errors.append(str(exc))
+    raise ValueError("；".join(errors))
+
+
 def _fetch_hithink_index(key: str, code: str, latest: str) -> dict[str, tuple[float, float]]:
     end_d = date.fromisoformat(latest)
     try:
@@ -252,7 +342,7 @@ def build_benchmarks_archive(
             if i > 1:
                 time.sleep(0.8)
             try:
-                em = _fetch_eastmoney_index(secid, window_start, latest)
+                em = _fetch_public_index(secid, window_start, latest)
             except ValueError:
                 if expected_set - set(merged):
                     raise
@@ -320,7 +410,7 @@ def sync_references(root: Path, *, include_benchmarks: bool = True, include_univ
         bench_rows = []
         counts = {}
         for idx_code, secid in DEFAULT_BENCHMARKS:
-            em = _fetch_eastmoney_index(secid, first, latest)
+            em = _fetch_public_index(secid, first, latest)
             ths = {}
             if key:
                 try:
