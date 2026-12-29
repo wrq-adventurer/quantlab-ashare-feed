@@ -225,6 +225,10 @@ def create_app(root: Path = ROOT, *, auto_sync: bool = False) -> FastAPI:
     async def api_save_plan(payload: PlanPayload):
         return await asyncio.to_thread(service.save_plan, payload.config)
 
+    @app.delete("/api/strategies/saved/{stem}")
+    async def api_delete_saved_plan(stem: str):
+        return await asyncio.to_thread(service.delete_saved_plan, stem)
+
     @app.post("/api/strategies/generate")
     async def api_generate_plan(payload: GeneratePlanPayload):
         return await asyncio.to_thread(

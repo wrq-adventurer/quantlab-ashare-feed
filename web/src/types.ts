@@ -95,6 +95,9 @@ export interface SerializedPlan {
   buy_text: string;
   sell_text: string;
   source?: string;
+  stem?: string;
+  file?: string;
+  saved_at?: string;
 }
 
 export interface ParamLimit {

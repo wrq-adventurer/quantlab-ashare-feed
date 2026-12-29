@@ -111,9 +111,14 @@ export const api = {
     }),
 
   savePlan: (config: PlanConfig) =>
-    request<{ file: string; plan: SerializedPlan }>("/api/strategies/save-plan", {
+    request<{ stem: string; file: string; plan: SerializedPlan }>("/api/strategies/save-plan", {
       method: "POST",
       body: JSON.stringify({ config }),
+    }),
+
+  deleteSavedPlan: (stem: string) =>
+    request<{ deleted: string }>(`/api/strategies/saved/${encodeURIComponent(stem)}`, {
+      method: "DELETE",
     }),
 
   generatePlan: (payload: { provider: "deepseek" | "codex"; prompt: string; model?: string; key?: string }) =>

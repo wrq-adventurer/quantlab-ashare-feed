@@ -4,11 +4,13 @@ import {
   Check,
   Code2,
   Copy,
+  FolderOpen,
   Link2,
   Play,
   Save,
   Sliders,
   Sparkles,
+  Trash2,
   Wand2,
 } from "lucide-react";
 import { api } from "../api";
@@ -48,6 +50,10 @@ export function StrategyStudioPage({
   const [previewErr, setPreviewErr] = useState("");
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [rightTab, setRightTab] = useState<"library" | "source">(
+    catalog.saved_plans.length > 0 ? "library" : "source",
+  );
+  const [lastSavedStem, setLastSavedStem] = useState("");
 
   // Optional AI assistant state
   const [showAI, setShowAI] = useState(false);
@@ -134,11 +140,24 @@ export function StrategyStudioPage({
     try {
       const res = await api.savePlan(plan);
       await onCatalogRefresh();
-      onNotify(`已保存独立策略脚本：${res.file}`, "ok");
+      setLastSavedStem(res.stem);
+      setRightTab("library");
+      onNotify(`已保存到策略库：workspace/agent_strategies/${res.file}`, "ok");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "保存失败", "err");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleDeleteSaved(stem: string) {
+    try {
+      await api.deleteSavedPlan(stem);
+      await onCatalogRefresh();
+      if (lastSavedStem === stem) setLastSavedStem("");
+      onNotify("已从策略库移除该策略文件", "ok");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "删除失败", "err");
     }
   }
 
@@ -609,61 +628,132 @@ export function StrategyStudioPage({
           </div>
         </div>
 
-        {/* Right Column: Live Standalone Python Export + Saved Plans */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="panel">
-            <div className="panel-header">
-              <span className="panel-title">
-                <Code2 size={15} className="pos" />
-                实时独立 Python 源码（无需安装 Assayer 即可复跑）
-              </span>
+        {/* Right Column: Top-of-Fold Tabbed Saved Strategy Library & Live Standalone Python Export */}
+        <div className="panel" style={{ display: "flex", flexDirection: "column" }}>
+          <div className="panel-header">
+            <div className="segmented">
+              <button
+                type="button"
+                className={rightTab === "library" ? "active" : ""}
+                onClick={() => setRightTab("library")}
+              >
+                <FolderOpen size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+                已保存策略库 ({catalog.saved_plans.length})
+              </button>
+              <button
+                type="button"
+                className={rightTab === "source" ? "active" : ""}
+                onClick={() => setRightTab("source")}
+              >
+                <Code2 size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+                实时独立 Python 源码
+              </button>
+            </div>
+            {rightTab === "source" ? (
               <button type="button" className="btn btn-sm" onClick={handleCopySource} disabled={!preview?.source}>
                 {copied ? <Check size={13} className="pos" /> : <Copy size={13} />}
                 {copied ? "已复制" : "复制源码"}
               </button>
-            </div>
-            <div className="panel-body">
-              <pre className="code-block">{preview?.source || "# 正在生成对应策略的独立 Python 源码..."}</pre>
-            </div>
-          </div>
-
-          <div className="panel">
-            <div className="panel-header">
-              <span className="panel-title">已保存策略库（{catalog.saved_plans.length}）</span>
+            ) : (
               <span className="muted mono" style={{ fontSize: 11 }}>
                 workspace/agent_strategies/
               </span>
-            </div>
-            <div style={{ maxHeight: 220, overflowY: "auto" }}>
+            )}
+          </div>
+
+          {rightTab === "library" ? (
+            <div style={{ maxHeight: 540, overflowY: "auto" }}>
               {catalog.saved_plans.length === 0 ? (
-                <div className="panel-body muted">暂无已保存策略，点击左侧「保存到策略库」即可沉淀复用。</div>
+                <div className="panel-body muted" style={{ padding: 28, textAlign: "center" }}>
+                  <div>暂无已保存策略</div>
+                  <div style={{ fontSize: 12, marginTop: 6 }}>
+                    点击左侧「保存到策略库」后，策略规则（.json）与独立可运行脚本（.py）会立即显示在此处，并保存在{" "}
+                    <code className="mono">workspace/agent_strategies/</code>。
+                  </div>
+                </div>
               ) : (
-                catalog.saved_plans.map((sp, i) => (
-                  <div
-                    key={`${sp.name}-${i}`}
-                    onClick={() => onChangePlan(structuredClone(sp.config))}
-                    style={{
-                      padding: "8px 14px",
-                      borderBottom: "1px solid rgba(28,38,53,0.5)",
-                      cursor: "pointer",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 10,
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 600 }}>{sp.name}</div>
-                      <div className="muted" style={{ fontSize: 11.5 }}>
+                catalog.saved_plans.map((sp, i) => {
+                  const isFresh = Boolean(sp.stem && sp.stem === lastSavedStem);
+                  return (
+                    <div
+                      key={sp.stem || `${sp.name}-${i}`}
+                      style={{
+                        padding: "10px 14px",
+                        borderBottom: "1px solid rgba(28,38,53,0.6)",
+                        background: isFresh ? "rgba(16,185,129,0.1)" : "transparent",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <strong style={{ fontSize: 13 }}>{sp.name}</strong>
+                          <span className="badge mono" style={{ fontSize: 10.5 }}>
+                            {sp.group}
+                          </span>
+                          {isFresh && (
+                            <span className="badge badge-emerald" style={{ fontSize: 10.5 }}>
+                              刚保存
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              onChangePlan(structuredClone(sp.config));
+                              onNotify(`已载入策略：${sp.name}`, "ok");
+                            }}
+                          >
+                            载入
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={running || !active.is_stock}
+                            onClick={() => {
+                              onChangePlan(structuredClone(sp.config));
+                              onRunPlan(sp.config);
+                            }}
+                          >
+                            <Play size={11} /> 回测
+                          </button>
+                          {sp.stem && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              title="删除本地策略文件"
+                              onClick={() => handleDeleteSaved(sp.stem!)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="muted" style={{ fontSize: 12 }}>
                         {sp.description}
                       </div>
+                      <div className="mono muted" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                        <span>{sp.file || ""}</span>
+                        <span>{sp.saved_at || ""}</span>
+                      </div>
                     </div>
-                    <span className="badge mono">{sp.group}</span>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
-          </div>
+          ) : (
+            <div className="panel-body">
+              <div className="muted" style={{ fontSize: 11.5, marginBottom: 8 }}>
+                以下源码与回测引擎逐行同源，可复制到任意装有 pandas / numpy / TA-Lib 的环境独立运行：
+              </div>
+              <pre className="code-block" style={{ maxHeight: 480 }}>
+                {preview?.source || "# 正在生成对应策略的独立 Python 源码..."}
+              </pre>
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -7,6 +7,7 @@ import json
 from math import isfinite
 import os
 from pathlib import Path
+import re
 import shutil
 from threading import RLock, Thread
 from typing import Any
@@ -28,6 +29,7 @@ PRICE_OVERLAY_INDICATORS = frozenset({
     "MA", "EMA", "WMA", "DEMA", "TEMA", "KAMA", "SAR", "LINEARREG", "BOLL", "DONCHIAN",
 })
 _REF_FILES = ("calendar.csv", "benchmarks.csv", "universe.csv", "suspensions.csv")
+_PLAN_STEM_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-z0-9_]+-[0-9]{1,3}p-[0-9a-f]{6}$")
 
 
 def clean_num(value: Any, digits: int | None = None) -> float | None:
@@ -611,7 +613,23 @@ class WorkbenchService:
             })
 
         with self._lock:
-            saved = [serialize_plan(p) for p in list(rules.saved_plans(self.root))[:40]]
+            saved = []
+            folder = self.root / "agent_strategies"
+            if folder.is_dir():
+                for path in sorted(folder.glob("*.json"), reverse=True):
+                    if path.stat().st_size > 8192:
+                        continue
+                    try:
+                        parsed = rules.parse_plan(path.read_text(encoding="utf8"))
+                    except (OSError, ValueError):
+                        continue
+                    item = serialize_plan(parsed)
+                    item["stem"] = path.stem
+                    item["file"] = path.with_suffix(".py").name
+                    item["saved_at"] = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                    saved.append(item)
+                    if len(saved) >= 40:
+                        break
             ema_specs = [asdict(s) for s in self.store.specs]
 
         return sanitize_json({
@@ -907,7 +925,21 @@ class WorkbenchService:
     def save_plan(self, config: dict[str, Any]) -> dict[str, Any]:
         plan = rules.parse_plan(json.dumps(config, ensure_ascii=False))
         path = plan.save(self.root)
-        return sanitize_json({"file": path.name, "plan": serialize_plan(plan, include_source=True)})
+        return sanitize_json({"stem": path.stem, "file": path.name, "plan": serialize_plan(plan, include_source=True)})
+
+    def delete_saved_plan(self, stem: str) -> dict[str, Any]:
+        if not _PLAN_STEM_RE.fullmatch(stem):
+            raise ValueError("无效的策略文件标识")
+        folder = (self.root / "agent_strategies").resolve()
+        removed = False
+        for ext in (".json", ".py"):
+            target = (folder / f"{stem}{ext}").resolve()
+            if target.is_relative_to(folder) and target.is_file():
+                target.unlink()
+                removed = True
+        if not removed:
+            raise FileNotFoundError(f"找不到已保存策略 {stem}")
+        return {"deleted": stem}
 
     def generate_plan(self, provider: str, prompt: str, model: str = "", key: str = "") -> dict[str, Any]:
         plan = agent.generate(provider, prompt, model=model, key=key)
