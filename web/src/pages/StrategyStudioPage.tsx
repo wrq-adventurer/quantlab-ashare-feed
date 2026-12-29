@@ -347,11 +347,27 @@ export function StrategyStudioPage({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button
               type="button"
+              className="btn btn-sm"
+              disabled={saving || Boolean(previewErr)}
+              onClick={handleSavePlan}
+            >
+              <Save size={13} /> {saving ? "保存中..." : "保存到策略库"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={running || Boolean(previewErr) || !active.is_stock}
+              onClick={() => onRunPlan(plan)}
+            >
+              <Play size={13} /> {running ? "回测中..." : "运行核验回测"}
+            </button>
+            <button
+              type="button"
               className={`btn btn-sm ${showAI ? "btn-primary" : ""}`}
               onClick={() => setShowAI((v) => !v)}
             >
               <Bot size={14} />
-              {showAI ? "收起可选 AI 助手" : "可选 AI 自然语言翻译"}
+              {showAI ? "收起 AI 助手" : "AI 翻译"}
             </button>
           </div>
         </div>
