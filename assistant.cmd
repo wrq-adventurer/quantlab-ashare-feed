@@ -1,5 +1,6 @@
 @echo off
 setlocal
+title Assayer
 pushd "%~dp0"
 ".venv\Scripts\python.exe" -X utf8 -B -m replay --assistant
 if errorlevel 1 pause

@@ -1,28 +1,33 @@
-"""File-backed EMA configurations, run summaries and exact local replays."""
+"""File-backed strategy configurations, run summaries and exact local replays."""
+from __future__ import annotations
+
+from contextlib import nullcontext
+from dataclasses import asdict
+from datetime import datetime
 import gzip
 import json
-import zipfile
-from dataclasses import asdict, dataclass
-from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
+import zipfile
 
-from .market import CSV_NAME, FOLDER, FXCM, ROOT, SIZE, SYNTH, preview
+from . import ROOT
+from .adjust import DEFAULT_MODE, has_adjustments, installed as adj_installed, label as adj_label, normalize_mode, stock_events
+from .assistant_tape import AssistantTape
+from .bulk import PACK, installed, market_snapshot
+from .file_io import atomic_path, read_json, write_json
+from .global_market import (
+    global_candles,
+    global_currency,
+    global_metadata,
+    is_global_stock,
+    list_installed_global,
+    to_yf_symbol,
+)
 from .player import SPEEDS
-from .series import CN, Candle, Span, cn_candles, cn_metadata, native
-from .bulk import installed, PACK
+from .results import Result, TEMPLATES
+from .series import CN, Span, cn_candles, cn_metadata
 from .stocks import Stock, is_stock, read_directory
-from .tape import COUNT, StrategySpec, Tape, build_tape
-
-EXAMPLES = Path(__file__).with_name("examples.json")
-TEMPLATES = (StrategySpec(), StrategySpec("短周期交叉", 5, 15), StrategySpec("长周期交叉", 20, 60))
-
-
-def write_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(f".{uuid4().hex}.tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(path)
+from .tape import StrategySpec, equity_dataset, market_file_digests
 
 
 def read_spec(path):
@@ -32,7 +37,7 @@ def read_spec(path):
     if path.stat().st_size > 16384:
         raise ValueError("配置文件不能超过 16 KB")
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = read_json(path)
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError("请检查 JSON 格式和 UTF-8 编码") from None
     if not isinstance(data, dict) or set(data) != {"name", "fast", "slow"}:
@@ -40,74 +45,13 @@ def read_spec(path):
     return StrategySpec(**data)
 
 
-@dataclass(frozen=True)
-class Result:
-    spec: StrategySpec
-    pnl: int
-    drawdown: int
-    fills: int
-    curve: list[int]
-    engine: str
-    created: str = ""
-    key: str = ""
-    market: str = SYNTH
-    span: Span = Span()
-    count: int = 0
-    dataset: str = ""
-
-    @classmethod
-    def measure(cls, tape: Tape, created="", key=""):
-        frames = tape.frames
-        # Display samples only. The metrics above always use every bar.
-        curve = [frames[round(i * (len(frames) - 1) / 239)].pnl for i in range(240)]
-        return cls(tape.spec, frames[-1].pnl, min(f.drawdown for f in frames),
-                   frames[-1].count, curve, tape.version, created, key, tape.market, tape.span,
-                   0 if not is_stock(tape.market) and tape.span == Span() else len(frames), tape.dataset)
-
-    @classmethod
-    def decode(cls, raw, root=ROOT):
-        result = cls(**{**raw, "spec": StrategySpec(**raw["spec"]), "span": Span(**raw.get("span", {}))})
-        result.span.validate(result.market, root)
-        if ((result.market not in (SYNTH, FXCM) and not is_stock(result.market)) or type(result.count) is not int
-                or not isinstance(result.curve, list) or len(result.curve) != 240
-                or any(type(v) is not int for v in [*result.curve, result.pnl,
-                                                    result.drawdown, result.fills])
-                or any(not isinstance(s, str) for s in [result.engine, result.created, result.key])):
-            raise ValueError("实验摘要损坏")
-        return result
-
-
-def save_frames(path, tape):
-    rows = [[f.time.isoformat(), f.close, f.fast, f.slow, f.ready,
-             [[fill.side, fill.price, fill.closing] for fill in f.fills], f.ask_close]
-            for f in tape.frames]
-    with gzip.open(path, "wt", encoding="utf-8", compresslevel=2) as stream:
-        prices = [[b.end.isoformat(), b.open, b.high, b.low, b.volume, b.ask_open] for b in tape.bars]
-        json.dump([int(tape.engine_total), rows, prices, asdict(tape.span), tape.market], stream,
-                  separators=(",", ":"))
-
-
 def load_frames(root, result):
     path = root / "runs" / (result.key + ".json.gz")
     with gzip.open(path, "rt", encoding="utf-8") as stream:
-        balance, rows, *more = json.load(stream)
-    bars, trades = [], {}
-    for stamp, close, fast, slow, ready, fills, *ask in rows:
-        when = datetime.fromisoformat(stamp)
-        bars.append((when, close, fast, slow, ready, *ask))
-        if fills:
-            trades[when] = fills
-    prices = []
-    if more:
-        values, span, market = more
-        if market != result.market or Span(**span) != result.span or len(values) != len(bars):
-            raise ValueError("行情快照与摘要不一致")
-        prices = [Candle(b[0], datetime.fromisoformat(end), o, h, l, b[1], v, ao, b[5])
-                  for b, (end, o, h, l, v, ao) in zip(bars, values)]
-    tape = build_tape(bars, trades, balance, result.engine, result.spec, result.market, result.span, prices, result.dataset)
-    count = result.count or (SIZE if result.market == FXCM else COUNT)
-    if len(bars) != count or Result.measure(tape, result.created, result.key) != result:
-        raise ValueError("回放与实验摘要不一致")
+        raw = json.load(stream)
+    tape = AssistantTape.from_snapshot(raw)
+    if Result.measure(tape, result.created, result.key) != result:
+        raise ValueError("策略回放与实验摘要不一致")
     return tape
 
 
@@ -121,51 +65,43 @@ class Workspace:
         self.spans = {}
         self.favorites = set()
         self.feeds = {}
-        self._preview = {}
+        self.global_stocks = {}
+        self._reference = (None, None)
+        self._load_ashares()
+        for item, daily_meta in list_installed_global(self.root).values():
+            self.register_global(item, daily_meta)
+        if not self.catalog:
+            self.catalog["sh600519"] = []
+        self.market = next(iter(self.catalog))
+        self.speed = SPEEDS.index(4)
+        self.warmup = False
+        self.adjust = DEFAULT_MODE
+        self._load_library()
+        self._load_preferences()
+
+    def _load_ashares(self):
         try:
             self.stocks, self.directory_date = read_directory(self.root)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             self.stocks = {k: Stock(k, v) for k, v in CN.items()}
             self.directory_date = ""
             self.errors.append("股票名录，按 S 后 Ctrl+R 重试")
+        examples = (self.root / PACK).with_name("examples.json")
+        sample_data = None
         try:
-            packed_stocks, self.pack = installed(self.root)
+            with market_snapshot(self.root):
+                packed_stocks, self.pack = installed(self.root)
+                if self.pack and examples.is_file():
+                    try:
+                        sample_data = examples.read_bytes()
+                    except OSError:
+                        self.errors.append("全市场示例")
         except (OSError, ValueError, TypeError, KeyError, AttributeError, zipfile.BadZipFile):
             packed_stocks, self.pack = {}, {}
             self.errors.append("全市场日线包，请按 U 重新导入")
         if self.pack and self.pack["date"] >= self.directory_date:
             self.stocks, self.directory_date = packed_stocks.copy(), self.pack["date"]
-        saved = self.root / "favorites.json"
-        if saved.exists():
-            try:
-                codes = json.loads(saved.read_text("utf8"))
-                if not isinstance(codes, list) or not all(is_stock(k) for k in codes):
-                    raise ValueError
-                self.favorites = set(codes)
-            except (OSError, ValueError):
-                self.errors.append("favorites.json")
-        for code in CN:
-            directory = self.root / "market" / "cn"
-            if not (directory / f"{code}-examples.json").exists():
-                continue
-            try:
-                rows = json.loads((directory / f"{code}-examples.json").read_text("utf8"))
-                sample = [Result.decode(r) for r in rows]
-                if len(sample) != 3 or any(r.market != code or r.span != Span("1d") for r in sample):
-                    raise ValueError("样例不匹配")
-                for period in ("1m", "5m", "1d"):
-                    next(cn_candles(self.root, code, period))
-                self.feeds[code] = cn_metadata(self.root, code)
-                self.catalog[code] = sample
-            except (OSError, ValueError, TypeError, KeyError, StopIteration):
-                self.errors.append(code + " 行情校验失败")
-        for path in sorted((self.root / "market/cn/imports").glob("*/manifest.json")):
-            code = path.parent.name
-            if is_stock(code) and code not in self.feeds:
-                try:
-                    self.register_stock(code)
-                except (OSError, ValueError, TypeError, KeyError, StopIteration, AttributeError):
-                    self.errors.append(code + " 行情校验失败")
+        self._load_local_stocks()
         if self.pack:
             stocks = self.pack["feeds"]
             for code in dict.fromkeys([*CN, *sorted(stocks, key=lambda k: k[2:])]):
@@ -173,31 +109,40 @@ class Workspace:
                     self.stocks.setdefault(code, packed_stocks[code])
                     self.feeds.setdefault(code, {})["1d"] = stocks[code]
                     self.catalog.setdefault(code, [])
-            examples = (self.root / PACK).with_name("examples.json")
-            if examples.exists():
+            if sample_data is not None:
                 try:
-                    for code, items in json.loads(examples.read_text("utf8")).items():
+                    for code, items in json.loads(sample_data).items():
                         if code in stocks:
                             self.catalog[code] = [Result.decode(r, self.root) for r in items if r["market"] == code]
-                except (OSError, ValueError, KeyError, TypeError):
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     self.errors.append("全市场示例")
-        if not self.feeds:
-            folder = self.root / FOLDER
-            if (folder / CSV_NAME).is_file() or (folder / "examples.json").exists():
+
+    def _load_local_stocks(self):
+        directory = self.root / "market" / "cn"
+        for code in CN:
+            if not (directory / f"{code}-examples.json").exists():
+                continue
+            try:
+                for period in ("1m", "5m", "1d"):
+                    next(cn_candles(self.root, code, period))
+                self.feeds[code] = cn_metadata(self.root, code)
+                self.catalog.setdefault(code, [])
+                rows = read_json(directory / f"{code}-examples.json")
+                sample = [Result.decode(r, self.root) for r in rows]
+                if len(sample) == len(TEMPLATES) and all(r.market == code and r.span == Span("1d") for r in sample):
+                    self.catalog[code] = sample
+            except (OSError, ValueError, TypeError, KeyError, StopIteration):
+                if code not in self.feeds:
+                    self.errors.append(code + " 行情校验失败")
+        for path in sorted((self.root / "market/cn/imports").glob("*/manifest.json")):
+            code = path.parent.name
+            if is_stock(code) and code not in self.feeds:
                 try:
-                    self.fx_prices = preview(self.root)
-                    entries = json.loads((folder / "examples.json").read_text("utf-8"))
-                    examples = [Result.decode(row) for row in entries]
-                    if ([item.spec for item in examples] != list(TEMPLATES)
-                            or any(item.market != FXCM or item.key for item in examples)):
-                        raise ValueError("FXCM 示例与行情不匹配")
-                    self.catalog[FXCM] = examples
-                except (OSError, ValueError, TypeError, KeyError):
-                    self.errors.append("FXCM 行情或样例校验失败")
-            self.catalog[SYNTH] = [Result.decode(row) for row in json.loads(EXAMPLES.read_text("utf-8"))]
-        self.market = next(iter(self.catalog))
-        self.speed = SPEEDS.index(4)
-        self.warmup = False
+                    self.register_stock(code)
+                except (OSError, ValueError, TypeError, KeyError, StopIteration, AttributeError):
+                    self.errors.append(code + " 行情校验失败")
+
+    def _load_library(self):
         for path in sorted((self.root / "strategies").glob("*.json"), reverse=True):
             try:
                 self.specs.append(read_spec(path))
@@ -206,27 +151,41 @@ class Workspace:
         self.specs.extend(TEMPLATES)
         for path in sorted((self.root / "runs").glob("*.json"), reverse=True):
             try:
-                row = Result.decode(json.loads(path.read_text("utf-8")), self.root)
+                row = Result.decode(read_json(path), self.root)
                 if not row.key or path.stem != row.key:
                     raise ValueError("无效的实验编号")
                 self.all_runs.append(row)
             except (OSError, ValueError, KeyError, TypeError):
                 self.errors.append(path.name)
+
+    def _load_preferences(self):
+        saved = self.root / "favorites.json"
+        if saved.exists():
+            try:
+                codes = read_json(saved)
+                if not isinstance(codes, list) or not all(is_stock(k) for k in codes):
+                    raise ValueError
+                self.favorites = set(codes)
+            except (OSError, ValueError):
+                self.errors.append("favorites.json")
         settings = self.root / "settings.json"
         if settings.exists():
             try:
-                config = json.loads(settings.read_text("utf-8"))
-                self.speed = SPEEDS.index(config["speed"])
-                self.warmup = config["warmup"] is True
+                config = read_json(settings)
+                speed = SPEEDS.index(config["speed"])
+                warmup = config["warmup"] is True
+                adjust = normalize_mode(config.get("adjust", DEFAULT_MODE))
+                spans = {}
                 for market, values in config.get("spans", {}).items():
                     if market in self.catalog:
-                        self.spans[market] = Span(**values).validate(market, self.root)
+                        spans[market] = Span(**values).validate(market, self.root)
                 choice = config.get("market", self.market)
                 if choice in self.catalog:
                     self.market = choice
-                elif choice not in (FXCM, SYNTH):
+                else:
                     self.errors.append("行情来源不可用")
-            except (OSError, ValueError, TypeError, KeyError):
+                self.speed, self.warmup, self.adjust, self.spans = speed, warmup, adjust, spans
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 self.errors.append(settings.name)
 
     def register_stock(self, code):
@@ -240,6 +199,14 @@ class Workspace:
         self.feeds[code] = feeds
         self.catalog.setdefault(code, [])
 
+    def register_global(self, item, daily_meta=None):
+        self.global_stocks[item.code] = item
+        feeds = global_metadata(self.root, item.code)
+        if not feeds and daily_meta:
+            feeds = {"1d": daily_meta}
+        self.feeds[item.code] = feeds
+        self.catalog.setdefault(item.code, [])
+
     def toggle_favorite(self, code):
         if code not in self.stocks:
             raise ValueError("该股票不在当前名录")
@@ -248,18 +215,41 @@ class Workspace:
         self.favorites = codes
 
     def recent_bars(self, code):
-        if code not in self._preview:
-            self._preview[code] = list(cn_candles(self.root, code, "1d", tail=60))[-60:]
-        return self._preview[code]
-
-    def name(self, market):
-        if is_stock(market):
-            return self.stocks[market].name if market in self.stocks else market.upper()
-        return "FXCM 历史" if market == FXCM else "合成行情"
+        if is_global_stock(code):
+            return list(global_candles(self.root, code, "1d", tail=60))
+        with market_snapshot(self.root):
+            return list(cn_candles(self.root, code, "1d", tail=60, adjust=self.adjust))[-60:]
 
     @property
-    def historical(self):
-        return self.market == FXCM
+    def adjust_info(self):
+        return adj_installed(self.root)
+
+    @property
+    def adjust_label(self):
+        return adj_label(self.adjust, available=has_adjustments(self.root))
+
+    def adjust_events_count(self, code):
+        return len(stock_events(self.root, code)) if is_stock(code) else 0
+
+    def name(self, market):
+        if is_global_stock(market):
+            item = self.global_stocks.get(market)
+            return item.name if item else to_yf_symbol(market)
+        return self.stocks[market].name if market in self.stocks else market.upper()
+
+    @property
+    def global_equity(self):
+        return is_global_stock(self.market)
+
+    @property
+    def equity(self):
+        return is_stock(self.market) or is_global_stock(self.market)
+
+    @property
+    def currency(self):
+        if is_global_stock(self.market):
+            return global_currency(self.market)
+        return "CNY"
 
     @property
     def stock(self):
@@ -273,37 +263,76 @@ class Workspace:
     def history(self):
         return [r for r in self.all_runs if r.market == self.market]
 
+    def dataset_for(self, span):
+        return equity_dataset(self.root, self.market, span, self.adjust)
+
     @property
     def dataset(self):
-        if native(self.span.period) == "1d":
-            return self.pack.get("feeds", {}).get(self.market, {}).get("sha256", "")
-        return ""
+        return self.dataset_for(self.span)
+
+    def _reference_id(self, dataset):
+        from .agent_check import current_reference_id
+
+        key = (dataset, market_file_digests(self.root, "benchmarks.csv", "calendar.csv"))
+        if self._reference[0] != key:
+            self._reference = key, current_reference_id(self.root, self.market, self.span)
+        return self._reference[1]
+
+    def _matching(self, rows):
+        candidates = [r for r in rows if r.span == self.span and r.dataset]
+        if not candidates:
+            return []
+        check_refs = self.stock and any(r.is_plan for r in candidates)
+        with market_snapshot(self.root) if check_refs else nullcontext():
+            try:
+                current = self.dataset
+            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+                return []
+            if not current:
+                return []
+            matches = [r for r in candidates if r.dataset == current]
+            if check_refs and any(r.is_plan for r in matches):
+                try:
+                    reference = self._reference_id(current)
+                except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+                    reference = None
+                matches = [r for r in matches if not r.is_plan or r.reference_id == reference]
+            return matches
 
     @property
     def runs(self):
-        return [r for r in self.history if r.span == self.span and r.dataset == self.dataset]
+        return self._matching(self.history)
 
     @property
     def examples(self):
-        return [r for r in self.catalog[self.market] if r.span == self.span and r.dataset == self.dataset]
+        return self._matching(self.catalog.get(self.market, ()))
 
     @property
     def results(self):
-        return self.runs + self.examples
+        return self._matching(self.history + self.catalog.get(self.market, []))
 
-    def settings(self, speed, warmup, market=None, span=None):
+    def settings(self, speed, warmup, market=None, span=None, adjust=None):
         selected = market or self.market
         if selected not in self.catalog:
             raise ValueError("当前行情不可用")
         spans = self.spans.copy()
         if span is not None:
             spans[selected] = span.validate(selected, self.root)
-        write_json(self.root / "settings.json",
-                   {"speed": SPEEDS[speed], "warmup": warmup, "market": selected,
-                    "spans": {k: asdict(v) for k, v in spans.items()}})
+        adj = normalize_mode(adjust) if adjust is not None else self.adjust
+        payload = {"speed": SPEEDS[speed], "warmup": warmup, "adjust": adj, "market": selected,
+                   "spans": {k: asdict(v) for k, v in spans.items()}}
+        settings_path = self.root / "settings.json"
+        if settings_path.exists():
+            try:
+                old = read_json(settings_path)
+                if isinstance(old, dict) and isinstance(old.get("feed_url"), str) and old["feed_url"].strip():
+                    payload["feed_url"] = old["feed_url"].strip()
+            except (OSError, ValueError, TypeError):
+                pass
+        write_json(settings_path, payload)
         self.spans = spans
         self.market = selected
-        self.speed, self.warmup = speed, warmup
+        self.speed, self.warmup, self.adjust = speed, warmup, adj
 
     def remember(self, spec):
         if spec not in self.specs:
@@ -317,8 +346,14 @@ class Workspace:
         key = now.strftime("%Y%m%d-%H%M%S-%f-") + uuid4().hex[:6]
         result = Result.measure(tape, now.strftime("%Y-%m-%d %H:%M:%S"), key)
         folder = self.root / "runs"
-        folder.mkdir(parents=True, exist_ok=True)
-        save_frames(folder / f"{key}.json.gz", tape)
-        write_json(folder / f"{key}.json", asdict(result))
+        snapshot = folder / f"{key}.json.gz"
+        with atomic_path(snapshot) as staging:
+            with gzip.open(staging, "wt", encoding="utf-8", compresslevel=2) as stream:
+                json.dump(tape.snapshot(), stream, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        try:
+            write_json(folder / f"{key}.json", asdict(result))
+        except BaseException:
+            snapshot.unlink(missing_ok=True)
+            raise
         self.all_runs.insert(0, result)
         return result

@@ -1,7 +1,9 @@
-"""One user-scoped generic Windows credential for Quant Lab's HiThink adapter."""
+"""One user-scoped generic Windows credential for Assayer's HiThink adapter."""
 import ctypes as ct
 import os
 from ctypes import wintypes as wt
+
+from . import APP_NAME
 
 TARGET = "QuantLab/HiThinkFinancialAPI"
 GENERIC = 1
@@ -52,7 +54,7 @@ def save(key):
     if not 0 < len(raw) <= 2560:
         raise ValueError("密钥长度不符合要求")
     buffer = ct.create_string_buffer(raw)
-    entry = Credential(Type=GENERIC, TargetName=TARGET, UserName="QuantLab",
+    entry = Credential(Type=GENERIC, TargetName=TARGET, UserName=APP_NAME,
                        Persist=LOCAL_MACHINE, CredentialBlobSize=len(raw),
                        CredentialBlob=ct.addressof(buffer))
     try:

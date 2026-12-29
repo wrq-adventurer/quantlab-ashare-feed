@@ -13,8 +13,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from replay import bulk, daily_patch, hithink
-from replay.workspace import ROOT
+from replay import APP_NAME, ROOT, adjust, bulk, daily_patch, hithink
 
 
 def _print_progress(stage: str, done: int, total: int):
@@ -27,15 +26,18 @@ def _print_progress(stage: str, done: int, total: int):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Quant Lab 开发者 A 股每日增量发布工具")
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} 开发者 A 股每日增量发布工具")
     parser.add_argument("--out", default="dist/feed", help="静态分发目录输出路径（默认 dist/feed）")
     parser.add_argument("--workspace", default=str(ROOT), help="工作区目录（默认 workspace）")
     parser.add_argument("--baseline", default="", help="首次发布时指定的基线 .qlpack（默认使用当前本地包）")
     parser.add_argument("--baseline-date", default="", help="云端无基线包时指定起始日期（如 2026-12-15）")
     parser.add_argument("--flat", action="store_true", help="扁平输出到同一目录（适配 GitHub Releases 下载地址）")
     parser.add_argument("--from-pack", default="", help="直接从已有新 .qlpack 提取增量（不联网请求同花顺）")
+    parser.add_argument("--adjustments", help="与 --from-pack 配套的本批次复权因子 .json.gz")
     parser.add_argument("--sync-local", action="store_true", help="发布完成后顺便把本机工作区也增量更新到最新")
     args = parser.parse_args(argv)
+    if args.adjustments and not args.from_pack:
+        parser.error("--adjustments 仅与 --from-pack 一起使用")
 
     root = Path(args.workspace)
     out_dir = Path(args.out)
@@ -45,23 +47,19 @@ def main(argv=None) -> int:
         return 1
 
     with TemporaryDirectory(prefix="ql-publish-") as tmp:
+        options = dict(baseline_pack=baseline if baseline.is_file() else None,
+                       baseline_date=args.baseline_date, flat=args.flat,
+                       reference_root=root, progress=_print_progress)
         if args.from_pack:
             new_pack = Path(args.from_pack)
             if not new_pack.is_file():
                 print(f"错误：找不到新日线包 {new_pack}", file=sys.stderr)
                 return 1
-            doc = daily_patch.publish_feed(
-                out_dir,
-                new_pack,
-                baseline_pack=baseline if baseline.is_file() else None,
-                baseline_date=args.baseline_date,
-                flat=args.flat,
-                progress=_print_progress,
-            )
+            doc = daily_patch.publish_feed(out_dir, new_pack, adjustments=args.adjustments, **options)
         else:
             key, source_label, _ = hithink.credentials()
             if not key:
-                print("错误：未找到同花顺 API Key。请先在 Quant Lab 按 H 保存密钥，或设置 HITHINK_FINANCE_API_KEY。",
+                print(f"错误：未找到同花顺 API Key。请先在 {APP_NAME} 按 H 保存密钥，或设置 HITHINK_FINANCE_API_KEY。",
                       file=sys.stderr)
                 return 1
             print(f"已读取同花顺凭据（来源：{source_label}）")
@@ -69,16 +67,15 @@ def main(argv=None) -> int:
             hithink._download(parquet, key, _print_progress, None, retries=3, retry_network=True)
             _print_progress("核对巨潮 A 股名录", 0, 0)
             directory, dir_date = hithink._directory(root)
-            doc = daily_patch.publish_from_parquet(
-                out_dir,
-                parquet,
-                directory,
-                dir_date,
-                baseline_pack=baseline if baseline.is_file() else None,
-                baseline_date=args.baseline_date,
-                flat=args.flat,
-                progress=_print_progress,
-            )
+            adj_parquet = Path(tmp) / "adjustment_factors.parquet"
+            hithink.download_adjustments(adj_parquet, key, _print_progress, None, retries=3, retry_network=True)
+            archive = Path(tmp) / daily_patch.ADJ_FEED_NAME
+            adjust.build_from_parquet(adj_parquet, archive)
+            doc = daily_patch.publish_from_parquet(out_dir, parquet, directory, dir_date,
+                                                   adjustments=archive, **options)
+            adj_info = doc["adjustments"]
+            print(f"  复权因子：{out_dir / adj_info['file']}（{adj_info['size'] / 1024:.1f} KB，"
+                  f"{adj_info['stock_count']:,} 股 · {adj_info['event_count']:,} 条除权除息）")
         if doc.get("status") == "up_to_date":
             print(f"分发目录已是最新（截至 {doc['latest']}），无需生成新补丁。")
         else:

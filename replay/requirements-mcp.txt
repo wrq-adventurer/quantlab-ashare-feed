@@ -1,0 +1,2 @@
+# Optional standalone Agent bridge. Install in its own environment.
+mcp==1.27.1

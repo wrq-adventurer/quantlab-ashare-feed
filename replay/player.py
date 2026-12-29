@@ -1,33 +1,71 @@
-"""Navigation state is separate from the immutable backtest."""
+"""Unified navigation state for AssistantTape playback and read-only indicator preview."""
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
-from .indicators import Studies
-from .stocks import is_stock
 
-from .tape import Tape
+from .agent_rules import indicator_lines
+from .assistant_tape import AssistantTape
+from .indicators import Studies
+from .tape import StudyPreview
 
 SPEEDS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
-FEES = (0, 0.25, 0.5, 1, 2, 5)
 
 
 @dataclass
 class Player:
-    tape: Tape
+    tape: AssistantTape | StudyPreview
     cursor: int = 0
     playing: bool = True
     page: int = 1
     speed_index: int = 2
-    fee_index: int = 3
     zoom: int = 1
     selected: int = 0
     catalog_original: int | None = None
     goto: str | None = None
     jump_error: str = ""
+    focus_index: int | None = None
+
+    def __post_init__(self):
+        if isinstance(self.tape, StudyPreview):
+            self.page = 6
+            self.playing = False
+
+    @cached_property
+    def averages(self):
+        if isinstance(self.tape, StudyPreview):
+            return []
+        return self.tape.averages(range(len(self.tape.frames)))
 
     @cached_property
     def studies(self):
-        return Studies(self.tape)
+        bank = Studies(self.tape)
+        if isinstance(self.tape, StudyPreview):
+            return bank
+        import numpy as np
+
+        plan = self.tape.plan
+        for index, item in enumerate(bank.menu):
+            condition = next((c for c in (plan.buy, plan.sell) if c.indicator == item.name), None)
+            if condition is None:
+                continue
+            item = replace(item, params=condition.params)
+            bank.menu[index] = item
+            # The indicator page also displays lines unused by the rule. Recompute
+            # only as a fallback for lines with no recorded decision operand.
+            labels = indicator_lines(item.name)
+            series = [None] * len(labels)
+            for side, rule in enumerate((plan.buy, plan.sell)):
+                if rule.indicator != item.name or rule.params != item.params:
+                    continue
+                for column, token in enumerate((rule.line, rule.target)):
+                    if token in labels:
+                        series[labels.index(token)] = np.array(
+                            [f.signal[side][column] for f in self.tape.frames], dtype=float)
+            if any(v is None for v in series):
+                fallback = bank.compute(item)
+                series = [v if v is not None else fallback[i] for i, v in enumerate(series)]
+            bank.cache[item] = tuple(series)
+        return bank
 
     def study_step(self, step, group=False):
         menu = self.studies.menu
@@ -61,11 +99,8 @@ class Player:
                     raise ValueError
                 fmt = "%Y%m%d" if len(self.goto) == 8 else "%Y%m%d%H%M"
                 target = datetime.strptime(self.goto, fmt).replace(tzinfo=self.frame.time.tzinfo)
-                if is_stock(self.tape.market):
-                    i = bisect_left(self.tape.bars, target, key=lambda b: b.end)
-                else:
-                    i = bisect_left(self.tape.frames, target, key=lambda f: f.time)
-                if i > self.last or target.date() < self.tape.frames[0].time.date():
+                i = bisect_left(self.tape.bars, target, key=lambda b: b.end)
+                if i > self.last or target.date() < self.tape.bars[0].time.date():
                     raise ValueError
                 self.seek(i)
                 self.goto = None
@@ -87,10 +122,6 @@ class Player:
         return SPEEDS[self.speed_index]
 
     @property
-    def fee(self):
-        return FEES[self.fee_index]
-
-    @property
     def event_count(self):
         return bisect_right(self.tape.events, self.cursor)
 
@@ -109,7 +140,7 @@ class Player:
 
     def show(self, page):
         self.catalog_original = None
-        self.page = page
+        self.page = 6 if isinstance(self.tape, StudyPreview) else page
         self.playing = False
         if page == 2 and self.event_count:
             self.seek(self.tape.events[self.event_count - 1])
@@ -132,7 +163,3 @@ class Player:
 
     def speed_up(self, direction):
         self.speed_index = max(0, min(self.speed_index + direction, len(SPEEDS) - 1))
-
-    def change_fee(self, direction):
-        self.show(3)
-        self.fee_index = (self.fee_index + direction) % len(FEES)

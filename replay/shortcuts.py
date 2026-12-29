@@ -1,18 +1,19 @@
 """Persist shortcut overrides and resolve keys within the current view."""
-import json
 import re
 from pathlib import Path
+from string import ascii_lowercase
 
-from .workspace import write_json
+from .file_io import read_json, write_json
 
 GROUPS = {
     "desk": ("工作台", {
         "a": "打开策略助手", "u": "打开数据中心", "s": "打开股票池",
-        "h": "同花顺设置", "n": "新建策略", "i": "导入策略",
+        "g": "港美股行情", "h": "同花顺设置", "m": "财务·板块·MCP", "n": "新建策略", "i": "导入策略",
         "e": "调整策略参数", "r": "运行回测", "t": "打开时间线", "k": "查看指标",
         "f": "下载分时行情", "q": "退出应用",
     }),
     "data": ("数据中心", {
+        "g": "A 股每日更新",
         "d": "更新通达信日线", "i": "导入行情文件", "e": "导出离线行情",
         "s": "返回股票池",
     }),
@@ -55,7 +56,7 @@ def active_actions(scope):
     if scope in ("desk", "data"):
         local.extend(f"assistant.{key}" for key in ASSISTANT_MODES)
     if scope == "data":
-        local.extend(f"desk.{key}" for key in "ahq")
+        local.extend(f"desk.{key}" for key in "ahmq")
     return local
 
 
@@ -68,7 +69,13 @@ class Shortcuts:
         self.overrides = {}
         self.load_error = False
         try:
-            overrides = json.loads(self.path.read_text("utf-8"))
+            overrides = read_json(self.path)
+            # Older configurations could assign G to another data-center action.
+            if isinstance(overrides, dict) and "data.g" not in overrides:
+                used = [overrides.get(a, DEFAULTS[a]) for a in ACTIVE["data"] if a != "data.g"]
+                if "g" in used:
+                    choices = ("alt+g", *("alt+" + k for k in ascii_lowercase))
+                    overrides["data.g"] = next(key for key in choices if key not in used)
             self.validate(overrides)
             self.overrides = overrides
         except FileNotFoundError:

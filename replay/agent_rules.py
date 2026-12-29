@@ -1,7 +1,7 @@
 """35 TA-Lib indicator strategy rules. Provider text is never executed as Python."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import lru_cache
 import json
 from math import isfinite
 from pathlib import Path
@@ -10,11 +10,11 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
-from .indicators import STUDIES
-from .workspace import write_json
+from . import APP_NAME
+from .indicators import (INDICATORS, ORDERED_PERIODS, PARAM_LIMITS, STUDIES,
+                         compute_outputs, output_labels, validate_params)
 
 GROUPS = ("动量", "趋势", "波动", "量能")
-INDICATORS = {s.name: s for s in STUDIES}
 BY_GROUP = {g: tuple(s.name for s in STUDIES if s.group == g) for g in GROUPS}
 
 OPS = {
@@ -44,49 +44,8 @@ def _is_num_target(target: str) -> bool:
     return isfinite(val) and -1e9 <= val <= 1e9
 
 
-def _validate_params(name: str, params) -> tuple:
-    study = INDICATORS[name]
-    if params is None or params == () or params == []:
-        return study.params
-    if not isinstance(params, (list, tuple)) or len(params) != len(study.params):
-        raise ValueError(f"{name} 需要 {len(study.params)} 个参数。")
-    cleaned = []
-    for default, val in zip(study.params, params):
-        if isinstance(val, bool):
-            raise ValueError("参数不能是布尔值。")
-        if isinstance(default, int):
-            if not isinstance(val, int) or isinstance(val, bool):
-                raise ValueError(f"{name} 周期参数必须是整数。")
-            if name in ("STOCH", "STOCHRSI", "BOLL") and default == 0:
-                if not (0 <= val <= 8):
-                    raise ValueError(f"{name} 平滑类型参数需在 0–8 之间。")
-            elif not (1 <= val <= 250):
-                raise ValueError(f"{name} 周期参数需在 1–250 之间。")
-            cleaned.append(val)
-        else:
-            if not isinstance(val, (int, float)) or not isfinite(val):
-                raise ValueError(f"{name} 浮点参数无效。")
-            val = float(val)
-            if not (0.0001 <= val <= 100.0):
-                raise ValueError(f"{name} 参数超出合理范围。")
-            cleaned.append(val)
-    if name in ("MA", "EMA") and len(cleaned) >= 2 and not (cleaned[0] < cleaned[-1]):
-        raise ValueError(f"{name} 首尾周期需要满足递增。")
-    if name == "MACD" and cleaned[0] >= cleaned[1]:
-        raise ValueError("MACD 快线周期必须小于慢线周期。")
-    if name == "ADOSC" and cleaned[0] >= cleaned[1]:
-        raise ValueError("ADOSC 快线周期必须小于慢线周期。")
-    if name == "PPO" and cleaned[0] >= cleaned[1]:
-        raise ValueError("PPO 快线周期必须小于慢线周期。")
-    return tuple(cleaned)
-
-
 def compute_indicator(df: pd.DataFrame, name: str, params: tuple | None = None) -> dict[str, pd.Series]:
     """Compute one of the 35 TA-Lib studies causally on daily OHLCV DataFrame."""
-    import talib as ta
-
-    study = INDICATORS[name]
-    p = _validate_params(name, params)
     inputs = {
         "o": df["open"].to_numpy(dtype=float),
         "h": df["high"].to_numpy(dtype=float),
@@ -94,33 +53,131 @@ def compute_indicator(df: pd.DataFrame, name: str, params: tuple | None = None) 
         "c": df["close"].to_numpy(dtype=float),
         "v": df["volume"].to_numpy(dtype=float),
     }
-    x = [inputs[k] for k in study.args]
-    if name in ("MA", "EMA"):
-        fn = ta.SMA if name == "MA" else ta.EMA
-        arrays = tuple(fn(x[0], n) for n in p)
-    elif name == "VOL":
-        arrays = (x[0], ta.SMA(x[0], p[0]), ta.SMA(x[0], p[1]))
-    elif name == "DMI":
-        arrays = tuple(fn(*x, *p) for fn in (ta.PLUS_DI, ta.MINUS_DI, ta.ADX))
-    elif name == "DONCHIAN":
-        hi, lo = ta.MAX(x[0], *p), ta.MIN(x[1], *p)
-        arrays = (hi, (hi + lo) / 2, lo)
-    elif name == "KDJ":
-        raw, _ = ta.STOCHF(*x, p[0], 1, 0)
-        k, d = np.full_like(raw, np.nan), np.full_like(raw, np.nan)
-        prev_k = prev_d = 50.0
-        for i, v in enumerate(raw):
-            if isfinite(v):
-                prev_k += (v - prev_k) / p[1]
-                prev_d += (prev_k - prev_d) / p[2]
-                k[i], d[i] = prev_k, prev_d
-        arrays = (k, d, 3 * k - 2 * d)
-    else:
-        res = getattr(ta, "BBANDS" if name == "BOLL" else name)(*x, *p)
-        arrays = res if isinstance(res, tuple) else (res,)
+    arrays = compute_outputs(name, params, inputs)
     labels = indicator_lines(name)
     return {label: pd.Series(arr, index=df.index, dtype=float)
             for label, arr in zip(labels, arrays)}
+
+
+@lru_cache(maxsize=4096)
+def _line_bars(name, params, line):
+    """History through the first defined value of the selected output, including that bar."""
+    from talib import abstract
+
+    if line in PRICE_LINES or _is_num_target(line):
+        return 1
+    index = indicator_lines(name).index(line)
+    if name in ("MA", "EMA", "VOL"):
+        if name == "VOL" and not index:
+            return 1
+        params = (params[index - (name == "VOL")],)
+        name = "EMA" if name == "EMA" else "SMA"
+    elif name == "DMI":
+        name = ("PLUS_DI", "MINUS_DI", "ADX")[index]
+    elif name == "MACD":
+        name, params = "MACDEXT", (params[0], 1, params[1], 1, params[2] if index else 1, 1)
+    elif name in ("STOCH", "STOCHRSI") and index == 0:
+        params = (*params[:-2], 1, 0)
+    elif name == "KDJ":
+        name, params = "STOCHF", (params[0], 1, 0)
+    elif name == "DONCHIAN":
+        name = "MAX"
+    elif name == "BOLL":
+        name = "BBANDS"
+    func = abstract.Function(name)
+    func.set_parameters(dict(zip(func.parameters, params)))
+    if func.lookback < 0:
+        raise ValueError(f"{name} 参数无法计算有效预热长度")
+    return func.lookback + 1
+
+
+def _operands(df, line, target, series_map):
+    left = df[line].astype(float) if line in PRICE_LINES else series_map[line]
+    if target in PRICE_LINES:
+        right = df[target].astype(float)
+    elif target in series_map:
+        right = series_map[target]
+    elif target.startswith("prev_"):
+        right = series_map[target[5:]].shift(1)
+    elif target in SELF_MA_TARGETS:
+        right = left.rolling(SELF_MA_TARGETS[target]).mean()
+    else:
+        right = pd.Series(float(target), index=df.index, dtype=float)
+    return left, right
+
+
+def _ready(op, left, right):
+    valid = np.isfinite(left) & np.isfinite(right)
+    if op.startswith("cross_"):
+        valid &= valid.shift(1, fill_value=False)
+    return valid
+
+
+def _compare(op, left, right):
+    if op == "gt":
+        return left > right
+    if op == "lt":
+        return left < right
+    if op == "cross_up":
+        return (left.shift(1) <= right.shift(1)) & (left > right)
+    if op == "cross_down":
+        return (left.shift(1) >= right.shift(1)) & (left < right)
+    raise ValueError(f"不支持的比较关系：{op}。")
+
+
+def _condition_fields(data):
+    if not isinstance(data, dict):
+        raise ValueError("条件必须是对象。")
+    allowed = {"indicator", "line", "op", "target", "params"}
+    if set(data) - allowed:
+        raise ValueError("条件包含不支持的字段。")
+    if "params" in data and not isinstance(data["params"], (list, tuple)):
+        raise ValueError("指标参数必须是数组。")
+    target = data.get("target")
+    if type(target) in (int, float):
+        target = str(target)
+    return data.get("indicator"), data.get("line"), data.get("op"), target, data.get("params", ())
+
+
+def _condition_params(indicator, line, op, target, params):
+    if type(indicator) is not str or indicator not in INDICATORS:
+        raise ValueError(f"不支持的指标：{indicator}。请从 35 项内置指标中选择。")
+    lines = indicator_lines(indicator)
+    if type(line) is not str or (line not in lines and line not in PRICE_LINES):
+        raise ValueError(f"{indicator} 不包含数据线：{line}。")
+    if type(op) is not str or op not in OPS:
+        raise ValueError(f"不支持的比较关系：{op}。")
+    if type(target) is not str or not target.strip():
+        raise ValueError("对比目标不能为空。")
+    valid_prev = {f"prev_{lb}" for lb in lines}
+    ok_target = (
+        target in lines
+        or target in PRICE_LINES
+        or target in SELF_MA_TARGETS
+        or target in valid_prev
+        or _is_num_target(target)
+    )
+    if not ok_target:
+        raise ValueError(f"{indicator} 不支持的对比目标：{target}。")
+    return validate_params(indicator, params)
+
+
+def _plan_fields(data):
+    if not isinstance(data, dict):
+        raise ValueError("策略配置必须是 JSON 对象。")
+    if data.get("indicator") == "unsupported":
+        raise ValueError("当前 35 项指标规则还不能表达这个需求，请改用更具体的指标条件。")
+    allowed = {"indicator", "buy", "sell", "exposure"}
+    if set(data) - allowed:
+        raise ValueError("策略配置包含不支持的字段。")
+    return data.get("indicator"), data.get("buy"), data.get("sell"), data.get("exposure")
+
+
+def _validate_plan(indicator, exposure):
+    if type(indicator) is not str or indicator not in INDICATORS:
+        raise ValueError(f"不支持的主指标：{indicator}。")
+    if type(exposure) is not int or not (1 <= exposure <= 100):
+        raise ValueError("仓位必须是 1–100 之间的整数百分比。")
 
 
 @dataclass(frozen=True)
@@ -132,77 +189,50 @@ class Condition:
     params: tuple = ()
 
     def __post_init__(self):
-        if type(self.indicator) is not str or self.indicator not in INDICATORS:
-            raise ValueError(f"不支持的指标：{self.indicator}。请从 35 项内置指标中选择。")
-        lines = indicator_lines(self.indicator)
-        if type(self.line) is not str or (self.line not in lines and self.line not in PRICE_LINES):
-            raise ValueError(f"{self.indicator} 不包含数据线：{self.line}。")
-        if type(self.op) is not str or self.op not in OPS:
-            raise ValueError(f"不支持的比较关系：{self.op}。")
-        if type(self.target) is not str or not self.target.strip():
-            raise ValueError("对比目标不能为空。")
-        valid_prev = {f"prev_{lb}" for lb in lines}
-        ok_target = (
-            self.target in lines
-            or self.target in PRICE_LINES
-            or self.target in SELF_MA_TARGETS
-            or self.target in valid_prev
-            or _is_num_target(self.target)
-        )
-        if not ok_target:
-            raise ValueError(f"{self.indicator} 不支持的对比目标：{self.target}。")
-        cleaned = _validate_params(self.indicator, self.params)
+        cleaned = _condition_params(self.indicator, self.line, self.op, self.target, self.params)
         object.__setattr__(self, "params", cleaned)
 
-    def _display_name(self, token: str) -> str:
+    def display_name(self, token: str) -> str:
         if token in LINE_LABELS:
             return LINE_LABELS[token]
         if token.startswith("prev_"):
-            return "昨日" + token[5:]
-        if self.indicator in ("MA", "EMA") and token in indicator_lines(self.indicator):
-            idx = indicator_lines(self.indicator).index(token)
-            prefix = "MA" if self.indicator == "MA" else "EMA"
-            return f"{prefix}{self.params[idx]}"
+            return "昨日" + self.display_name(token[5:])
+        lines = indicator_lines(self.indicator)
+        if token in lines:
+            return output_labels(self.indicator, self.params)[lines.index(token)]
         return token
 
     def describe(self) -> str:
-        left = self._display_name(self.line)
-        right = self._display_name(self.target)
-        if self.line not in PRICE_LINES and self.indicator not in ("MA", "EMA") and left != self.indicator:
+        left = self.display_name(self.line)
+        right = self.display_name(self.target)
+        if self.line not in PRICE_LINES and self.indicator not in ("MA", "EMA", "VOL") and left != self.indicator:
             left = f"{self.indicator}.{left}"
         return f"{left} {OPS[self.op]} {right}"
 
     def min_bars(self) -> int:
-        int_params = [x for x in self.params if isinstance(x, int)]
-        base = max(int_params, default=14)
+        left = _line_bars(self.indicator, self.params, self.line)
         if self.target in SELF_MA_TARGETS:
-            base += SELF_MA_TARGETS[self.target]
-        if self.indicator in ("MACD", "PPO", "TRIX"):
-            base += 15
-        return max(base + 2, 5)
+            right = left + SELF_MA_TARGETS[self.target] - 1
+        else:
+            right = _line_bars(self.indicator, self.params, self.target.removeprefix("prev_"))
+            right += self.target.startswith("prev_")
+        return max(left, right) + self.op.startswith("cross_")
+
+    def operands(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+        series_map = compute_indicator(df, self.indicator, self.params)
+        return _operands(df, self.line, self.target, series_map)
 
     def evaluate(self, df: pd.DataFrame) -> pd.Series:
-        series_map = compute_indicator(df, self.indicator, self.params)
-        left = df[self.line].astype(float) if self.line in PRICE_LINES else series_map[self.line]
-        if self.target in PRICE_LINES:
-            right = df[self.target].astype(float)
-        elif self.target in series_map:
-            right = series_map[self.target]
-        elif self.target.startswith("prev_"):
-            right = series_map[self.target[5:]].shift(1)
-        elif self.target in SELF_MA_TARGETS:
-            right = left.rolling(SELF_MA_TARGETS[self.target]).mean()
-        else:
-            right = pd.Series(float(self.target), index=df.index, dtype=float)
-        valid = left.notna() & right.notna()
-        if self.op == "gt":
-            return (left > right) & valid
-        if self.op == "lt":
-            return (left < right) & valid
-        prev_valid = left.shift(1).notna() & right.shift(1).notna()
-        if self.op == "cross_up":
-            return (left.shift(1) <= right.shift(1)) & (left > right) & valid & prev_valid
-        return (left.shift(1) >= right.shift(1)) & (left < right) & valid & prev_valid
+        return self.matches(*self.operands(df))
+
+    def ready(self, left: pd.Series, right: pd.Series) -> pd.Series:
+        return _ready(self.op, left, right)
+
+    def matches(self, left: pd.Series, right: pd.Series) -> pd.Series:
+        return self.ready(left, right) & self._compare(left, right)
+
+    def _compare(self, left, right):
+        return _compare(self.op, left, right)
 
     def to_dict(self) -> dict:
         return {
@@ -215,18 +245,7 @@ class Condition:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Condition":
-        if not isinstance(data, dict):
-            raise ValueError("条件必须是对象。")
-        allowed = {"indicator", "line", "op", "target", "params"}
-        if set(data) - allowed:
-            raise ValueError("条件包含不支持的字段。")
-        return cls(
-            indicator=data.get("indicator"),
-            line=data.get("line"),
-            op=data.get("op"),
-            target=str(data.get("target")) if isinstance(data.get("target"), (int, float)) and not isinstance(data.get("target"), bool) else data.get("target"),
-            params=tuple(data.get("params") or ()),
-        )
+        return cls(*_condition_fields(data))
 
 
 def _hold(buy: pd.Series, sell: pd.Series) -> pd.Series:
@@ -234,11 +253,6 @@ def _hold(buy: pd.Series, sell: pd.Series) -> pd.Series:
     state[buy] = 1.0
     state[sell] = 0.0
     return state.ffill().fillna(0.0)
-
-
-def _run_plan(df: pd.DataFrame, buy: Condition, sell: Condition, exposure: int) -> pd.Series:
-    signal = _hold(buy.evaluate(df), sell.evaluate(df))
-    return signal.shift(1).fillna(0.0) * (exposure / 100.0)
 
 
 @dataclass(frozen=True)
@@ -249,49 +263,87 @@ class Plan:
     exposure: int = 100
 
     def __post_init__(self):
-        if type(self.indicator) is not str or self.indicator not in INDICATORS:
-            raise ValueError(f"不支持的主指标：{self.indicator}。")
+        _validate_plan(self.indicator, self.exposure)
         if not isinstance(self.buy, Condition) or not isinstance(self.sell, Condition):
             raise ValueError("买入和卖出条件格式不正确。")
-        if type(self.exposure) is not int or not (1 <= self.exposure <= 100):
-            raise ValueError("仓位必须是 1–100 之间的整数百分比。")
 
     @property
     def group(self) -> str:
         return INDICATORS[self.indicator].group
 
     @property
+    def study(self):
+        study = INDICATORS[self.indicator]
+        for condition in (self.buy, self.sell):
+            if condition.indicator == study.name:
+                return replace(study, params=condition.params)
+        return study
+
+    @property
     def min_bars(self) -> int:
+        """Completed bars needed BEFORE the first scored open."""
         return max(self.buy.min_bars(), self.sell.min_bars())
+
+    def _inputs(self, frame):
+        buy, sell = self.buy.operands(frame), self.sell.operands(frame)
+        ready = self.buy.ready(*buy) & self.sell.ready(*sell)
+        return ready, buy, sell
+
+    def signals(self, frame):
+        """Gate both decisions before carrying state, including throughout warm-up."""
+        ready, buy, sell = self._inputs(frame)
+        return ((*buy, ready & self.buy._compare(*buy)),
+                (*sell, ready & self.sell._compare(*sell)))
+
+    def require_ready(self, frame, start=0, *, unit="日线"):
+        available = start if start else len(frame) - 1
+        if available < self.min_bars or start >= len(frame):
+            raise ValueError(f"样本过短，首次交易前至少需要 {self.min_bars} 根有效{unit}。")
+        ready, _, _ = self._inputs(frame)
+        usable = ready.shift(1, fill_value=False).iloc[start:]
+        if not usable.any() or (start and not usable.iloc[0]):
+            raise ValueError("指标预热不足，计分开盘前缺少有效买卖条件")
+        return int(usable.sum())
 
     @property
     def ema_periods(self) -> tuple[int, int] | None:
         """If this plan is a pure 100% EMA crossover, return (fast, slow) for workbench transfer."""
         if (self.indicator == "EMA" and self.exposure == 100
                 and self.buy.indicator == "EMA" and self.sell.indicator == "EMA"
+                and self.buy.op == "gt" and self.sell.op == "lt"
+                and self.buy.line == self.sell.line and self.buy.target == self.sell.target
                 and self.buy.params == self.sell.params):
             lines = indicator_lines("EMA")
             if self.buy.line in lines and self.buy.target in lines:
                 f = self.buy.params[lines.index(self.buy.line)]
                 s = self.buy.params[lines.index(self.buy.target)]
-                if f < s:
+                if 2 <= f < s <= 250:
                     return (f, s)
         return None
 
     @property
     def name(self) -> str:
-        p = self.buy.params
-        p_txt = ",".join(str(x) for x in p) if p else ""
-        head = f"{self.indicator}({p_txt})" if p_txt else self.indicator
+        def label(rule):
+            text = ",".join(map(str, rule.params))
+            return f"{rule.indicator}({text})" if text else rule.indicator
+
+        head = label(self.buy)
+        if head != label(self.sell):
+            head = f"买 {head} / 卖 {label(self.sell)}"
         return f"{head} · {self.exposure}%"
+
+    @property
+    def label(self) -> str:
+        return self.name
 
     @property
     def description(self) -> str:
         return f"买入：{self.buy.describe()}；卖出：{self.sell.describe()}。"
 
-    @property
-    def function(self):
-        return partial(_run_plan, buy=self.buy, sell=self.sell, exposure=self.exposure)
+    def function(self, df: pd.DataFrame) -> pd.Series:
+        buy, sell = self.signals(df)
+        signal = _hold(buy[2], sell[2])
+        return signal.shift(1).fillna(0.0) * (self.exposure / 100.0)
 
     def to_dict(self) -> dict:
         return {
@@ -302,119 +354,86 @@ class Plan:
         }
 
     def source(self) -> str:
+        """Build a standalone strategy from the same functions used for evaluation."""
         cfg = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
-        return f'''# Quant Lab · 35 项 TA-Lib 指标策略（收盘信号于下一交易日开盘生效）
+        return f'''# {APP_NAME} · 35 项 TA-Lib 指标策略（收盘信号于下一交易日开盘生效）
 from math import isfinite
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
-import talib as ta
 
 NAME = {self.name!r}
 DESCRIPTION = {self.description!r}
 CONFIG = {cfg}
 
-_SPECS = {{
-    "RSI": ("c", ("RSI",)), "MACD": ("c", ("DIF", "DEA", "柱")),
-    "KDJ": ("hlc", ("K", "D", "J")), "STOCH": ("hlc", ("K", "D")),
-    "STOCHRSI": ("c", ("K", "D")), "CCI": ("hlc", ("CCI",)),
-    "WILLR": ("hlc", ("W%R",)), "ROC": ("c", ("ROC%",)),
-    "MOM": ("c", ("MOM",)), "CMO": ("c", ("CMO",)),
-    "PPO": ("c", ("PPO%",)), "TRIX": ("c", ("TRIX%",)),
-    "ULTOSC": ("hlc", ("UO",)), "MA": ("c", ("MA5", "MA10", "MA20")),
-    "EMA": ("c", ("E5", "E10", "E20")), "WMA": ("c", ("WMA",)),
-    "DEMA": ("c", ("DEMA",)), "TEMA": ("c", ("TEMA",)),
-    "KAMA": ("c", ("KAMA",)), "SAR": ("hl", ("SAR",)),
-    "DMI": ("hlc", ("+DI", "−DI", "ADX")), "ADX": ("hlc", ("ADX",)),
-    "AROON": ("hl", ("下行", "上行")), "LINEARREG": ("c", ("回归",)),
-    "BOLL": ("c", ("上轨", "中轨", "下轨")), "ATR": ("hlc", ("ATR",)),
-    "NATR": ("hlc", ("NATR%",)), "TRANGE": ("hlc", ("TR",)),
-    "STDDEV": ("c", ("标准差",)), "DONCHIAN": ("hl", ("上轨", "中轨", "下轨")),
-    "VOL": ("v", ("股", "MA5", "MA10")), "OBV": ("cv", ("OBV",)),
-    "MFI": ("hlcv", ("MFI",)), "AD": ("hlcv", ("AD",)),
-    "ADOSC": ("hlcv", ("ADOSC",)),
-}}
-_SELF_MA = {{"ma5": 5, "ma10": 10, "ma20": 20, "ma60": 60}}
-_PRICES = ("close", "open", "high", "low", "volume")
-
-
-def _compute(df, name, params):
-    args, labels = _SPECS[name]
-    cols = {{"o": df["open"], "h": df["high"], "l": df["low"], "c": df["close"], "v": df["volume"]}}
-    x = [cols[k].to_numpy(dtype=float) for k in args]
-    p = tuple(params)
-    if name in ("MA", "EMA"):
-        fn = ta.SMA if name == "MA" else ta.EMA
-        arrays = tuple(fn(x[0], n) for n in p)
-    elif name == "VOL":
-        arrays = (x[0], ta.SMA(x[0], p[0]), ta.SMA(x[0], p[1]))
-    elif name == "DMI":
-        arrays = tuple(fn(*x, *p) for fn in (ta.PLUS_DI, ta.MINUS_DI, ta.ADX))
-    elif name == "DONCHIAN":
-        hi, lo = ta.MAX(x[0], *p), ta.MIN(x[1], *p)
-        arrays = (hi, (hi + lo) / 2, lo)
-    elif name == "KDJ":
-        raw, _ = ta.STOCHF(*x, p[0], 1, 0)
-        k, d = np.full_like(raw, np.nan), np.full_like(raw, np.nan)
-        pk = pd_ = 50.0
-        for i, v in enumerate(raw):
-            if isfinite(v):
-                pk += (v - pk) / p[1]
-                pd_ += (pk - pd_) / p[2]
-                k[i], d[i] = pk, pd_
-        arrays = (k, d, 3 * k - 2 * d)
-    else:
-        res = getattr(ta, "BBANDS" if name == "BOLL" else name)(*x, *p)
-        arrays = res if isinstance(res, tuple) else (res,)
-    return {{lb: pd.Series(arr, index=df.index, dtype=float) for lb, arr in zip(labels, arrays)}}
-
-
-def _eval_cond(df, cond):
-    smap = _compute(df, cond["indicator"], cond["params"])
-    line, target, op = cond["line"], cond["target"], cond["op"]
-    left = df[line].astype(float) if line in _PRICES else smap[line]
-    if target in _PRICES:
-        right = df[target].astype(float)
-    elif target in smap:
-        right = smap[target]
-    elif target.startswith("prev_"):
-        right = smap[target[5:]].shift(1)
-    elif target in _SELF_MA:
-        right = left.rolling(_SELF_MA[target]).mean()
-    else:
-        right = pd.Series(float(target), index=df.index, dtype=float)
-    valid = left.notna() & right.notna()
-    if op == "gt":
-        return (left > right) & valid
-    if op == "lt":
-        return (left < right) & valid
-    pvalid = left.shift(1).notna() & right.shift(1).notna()
-    if op == "cross_up":
-        return (left.shift(1) <= right.shift(1)) & (left > right) & valid & pvalid
-    return (left.shift(1) >= right.shift(1)) & (left < right) & valid & pvalid
-
-
-def generate_positions(df: pd.DataFrame) -> pd.Series:
-    buy = _eval_cond(df, CONFIG["buy"])
-    sell = _eval_cond(df, CONFIG["sell"])
-    state = pd.Series(float("nan"), index=df.index)
-    state[buy] = 1.0
-    state[sell] = 0.0
-    return state.ffill().fillna(0.0).shift(1).fillna(0.0) * (CONFIG["exposure"] / 100.0)
+{_export_runtime()}
 '''
 
     def save(self, root) -> Path:
+        from .file_io import write_json, write_text
+
         folder = Path(root) / "agent_strategies"
-        folder.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         slug = self.indicator.lower()
         stem = f"{stamp}-{slug}-{self.exposure}p-{uuid4().hex[:6]}"
         path = folder / f"{stem}.py"
-        text = self.source()
-        temp = path.with_suffix(".tmp")
-        temp.write_text(text, encoding="utf8")
-        temp.replace(path)
-        write_json(path.with_suffix(".json"), self.to_dict())
+        write_text(path, self.source())
+        try:
+            write_json(path.with_suffix(".json"), self.to_dict())
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
         return path
+
+
+@lru_cache(maxsize=1)
+def _export_runtime():
+    """Embed only project-owned calculations. Exported scripts need no Assayer installation."""
+    from inspect import getsource
+    from .indicators import _param_kind, momentum_outputs
+
+    specs = "\n".join(
+        f"    {s.name!r}: SimpleNamespace(args={s.args!r}, labels={s.labels!r}, params={s.params!r}),"
+        for s in STUDIES
+    )
+    functions = (_param_kind, validate_params, momentum_outputs, compute_outputs, indicator_lines,
+                 _is_num_target, _condition_fields, _condition_params, _plan_fields, _validate_plan,
+                 compute_indicator, _operands, _ready, _compare, _hold)
+    try:
+        calculations = "\n\n\n".join(getsource(fn).rstrip() for fn in functions)
+    except (OSError, TypeError) as exc:
+        raise ValueError("无法读取本地指标计算源码，未生成策略。") from exc
+    return f'''INDICATORS = {{
+{specs}
+}}
+PARAM_LIMITS = {PARAM_LIMITS!r}
+ORDERED_PERIODS = {ORDERED_PERIODS!r}
+SELF_MA_TARGETS = {SELF_MA_TARGETS!r}
+PRICE_LINES = {PRICE_LINES!r}
+OPS = {tuple(OPS)!r}
+
+
+{calculations}
+
+
+def _eval_cond(df, fields, params):
+    name, line, op, target, _ = fields
+    values = compute_indicator(df, name, params)
+    left, right = _operands(df, line, target, values)
+    return _ready(op, left, right), _compare(op, left, right)
+
+
+def generate_positions(df: pd.DataFrame) -> pd.Series:
+    indicator, buy, sell, exposure = _plan_fields(CONFIG)
+    _validate_plan(indicator, exposure)
+    buy, sell = _condition_fields(buy), _condition_fields(sell)
+    buy_params, sell_params = _condition_params(*buy), _condition_params(*sell)
+    buy_ready, buy_signal = _eval_cond(df, buy, buy_params)
+    sell_ready, sell_signal = _eval_cond(df, sell, sell_params)
+    ready = buy_ready & sell_ready
+    signal = _hold(ready & buy_signal, ready & sell_signal)
+    return signal.shift(1).fillna(0.0) * (exposure / 100.0)'''
 
 
 def _p(ind: str, b_line: str, b_op: str, b_tgt: str,
@@ -479,19 +498,8 @@ def parse_plan(content: str) -> Plan:
         data = json.loads(content)
     except ValueError:
         raise ValueError("策略配置不是有效的 JSON 对象。") from None
-    if not isinstance(data, dict):
-        raise ValueError("策略配置必须是 JSON 对象。")
-    if data.get("indicator") == "unsupported":
-        raise ValueError("当前 35 项指标规则还不能表达这个需求，请改用更具体的指标条件。")
-    allowed = {"indicator", "buy", "sell", "exposure"}
-    if set(data) - allowed:
-        raise ValueError("策略配置包含不支持的字段。")
-    return Plan(
-        indicator=data.get("indicator"),
-        buy=Condition.from_dict(data.get("buy")),
-        sell=Condition.from_dict(data.get("sell")),
-        exposure=data.get("exposure"),
-    )
+    indicator, buy, sell, exposure = _plan_fields(data)
+    return Plan(indicator, Condition.from_dict(buy), Condition.from_dict(sell), exposure)
 
 
 def saved_plans(root):

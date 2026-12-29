@@ -31,7 +31,8 @@ class HiThinkSettings(ModalScreen):
     HiThinkSettings #probe, HiThinkSettings #sync {
         background: #9be9d2; color: #071312; text-style: bold;
     }
-    HiThinkSettings #sync { width: 2fr; }
+    HiThinkSettings #sync { width: 1.6fr; }
+    HiThinkSettings #hub { width: 1.4fr; background: #233d38; color: #b6ecde; text-style: bold; }
     HiThinkSettings #sync.confirm, HiThinkSettings #forget.confirm {
         background: #ffbf8d; color: #1d150c; text-style: bold;
     }
@@ -64,11 +65,12 @@ class HiThinkSettings(ModalScreen):
                 yield Button("申请密钥", id="apply")
                 yield Button("删除密钥", id="forget")
             yield Static("测试只读取一只股票的快照，不会修改本地行情。", id="snapshot", markup=False)
-            yield Static("全市场同步   /   沪深京 A 股  ·  近 10 年  ·  不复权", classes="accent")
+            yield Static("全市场同步   /   沪深京 A 股  ·  近 10 年  ·  日线 + 复权因子", classes="accent")
             yield Static(active, id="current", markup=False)
             yield Static("使用巨潮名录筛选。校验通过后替换当前日线，保留分钟线与战绩。", classes="muted")
             with Horizontal():
                 yield Button("同步全市场日线", id="sync")
+                yield Button("财务·板块·MCP", id="hub")
                 yield Button("返回", id="back")
             yield Static("仅点保存才写入本机 Windows 凭据管理器。", id="message", markup=False)
 
@@ -94,6 +96,7 @@ class HiThinkSettings(ModalScreen):
         self.query_one("#forget", Button).disabled = self.checking or not self.stored
         self.query_one("#probe", Button).disabled = self.checking
         self.query_one("#sync", Button).disabled = self.checking
+        self.query_one("#hub", Button).disabled = self.checking
         for name, title, confirm in (("sync", "同步全市场日线", "确认下载并启用"),
                                      ("forget", "删除密钥", "确认删除")):
             button = self.query_one("#" + name, Button)
@@ -175,6 +178,12 @@ class HiThinkSettings(ModalScreen):
                 self.query_one("#snapshot", Static).update("正在请求同花顺行情快照…")
                 self._message("密钥只随请求发送给同花顺。")
                 self._probe(job)
+            elif action == "hub":
+                key = self.query_one(Input).value.strip()
+                self.closing = True
+                self.query_one(Input).value = ""
+                self.dismiss(("hub", key))
+                return
             elif action == "sync":
                 key = self._key()
                 if not confirmed:

@@ -1,14 +1,16 @@
-"""EUR/USD prices use 5 decimals. Equity P&L scales cents by order size."""
+"""Strategy specifications, dataset fingerprints, and unified equity playback."""
 from dataclasses import dataclass
-from datetime import datetime
-from .market import FXCM, ROOT, SYNTH
-from .series import Span, Candle, candles
-from .stocks import is_stock, quantity
+from functools import lru_cache
+from hashlib import sha256
+from pathlib import Path
+
+from . import ROOT
+from .global_market import global_currency, is_global_stock
+from .series import Candle, Span, candles
+from .stocks import is_stock
 
 START = 1_000_000
-UNITS = 100_000
-SEED = 42
-COUNT = 10_000
+GLOBAL_ORDER_SHARES = 100  # Fixed HK/US simulation size, independent of exchange board lots.
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,221 +34,268 @@ class StrategySpec:
 
 
 @dataclass(frozen=True, slots=True)
-class Fill:
-    side: int
-    closing: bool
-    price: int
-    profit: int | None
+class StudyPreview:
+    """Price-only indicator view with no simulated account or savable result."""
+    market: str
+    spec: StrategySpec
+    span: Span
+    bars: tuple[Candle, ...]
+    events: tuple = ()
 
     @property
-    def action(self):
-        if self.closing:
-            return "平空" if self.side == 1 else "平多"
-        return "开多" if self.side == 1 else "开空"
+    def frames(self):
+        return self.bars
 
 
-@dataclass(frozen=True, slots=True)
-class Frame:
-    time: datetime
-    close: int
-    fast: float
-    slow: float
-    ready: bool
-    position: int
-    entry: int
-    realized: int
-    pnl: int
-    drawdown: int
-    count: int
-    fills: tuple[Fill, ...]
-    ask_close: int | None = None
+@lru_cache(maxsize=2)
+def _execution_code(ashare):
+    names = ("series", "tape", "ashare_ema", "agent_rules", "indicators", "assistant_tape")
+    if ashare:
+        names += ("nautilus_ashare", "corporate_actions", "adjust")
+    else:
+        names += ("global_store",)
+    return tuple(sha256(Path(__file__).with_name(name + ".py").read_bytes()).hexdigest() for name in names)
 
 
-@dataclass(frozen=True)
-class Tape:
-    frames: tuple[Frame, ...]
-    events: tuple[int, ...]
-    engine_total: int
-    version: str
-    spec: StrategySpec = StrategySpec()
-    market: str = SYNTH
-    span: Span = Span()
-    bars: tuple[Candle, ...] = ()
-    dataset: str = ""
+@lru_cache(maxsize=128)
+def _window(root, market, span, source_id):
+    """Resolve actual trading bounds once per immutable price and suspension snapshot."""
+    if is_stock(market):
+        from .agent_check import market_bars
+        rows = market_bars(root, market, span, "none")
+    else:
+        rows = candles(root, market, span)
+    if not rows:
+        return ()
+    return rows[0].time.isoformat(), rows[-1].end.isoformat(), len(rows)
 
 
-def build_tape(observations, trades, engine_total, version, spec=StrategySpec(), market=SYNTH, span=Span(), bars=(), dataset=""):
-    """Reconstruct the end of each bar from recorded fills, including on_stop."""
-    frames, events = [], []
-    multiplier = quantity(market) // 100 if is_stock(market) else 1
-    position = entry = realized = peak = count = 0
-    for i, (stamp, close, fast, slow, ready, *extra) in enumerate(observations):
-        ask_close = extra[0] if extra else None
-        if market == FXCM and (ask_close is None or ask_close < close):
-            raise ValueError("历史行情缺少有效的卖方报价")
-        fills = []
-        for side, price, closing in trades.get(stamp, ()):
-            if closing:
-                if position != -side:
-                    raise ValueError("平仓方向与当前持仓不一致")
-                profit = (price - entry) * position * multiplier
-                realized += profit
-                position = entry = 0
-            else:
-                if position:
-                    raise ValueError("演示策略不支持叠加持仓")
-                position, entry, profit = side, price, None
-            fills.append(Fill(side, closing, price, profit))
-        if fills:
-            events.append(i)
-        count += len(fills)
-        mark = ask_close if position < 0 and ask_close is not None else close
-        pnl = realized + (mark - entry) * position * multiplier
-        peak = max(peak, pnl)
-        frames.append(Frame(stamp, close, fast, slow, ready, position, entry,
-                            realized, pnl, pnl - peak, count, tuple(fills), ask_close))
-    if not frames or (position and not is_stock(market)) or count != sum(map(len, trades.values())):
-        raise ValueError("成交时间或期末持仓异常，无法生成完整回放")
-    expected_cash = START + realized - (position * entry * multiplier if is_stock(market) else 0)
-    if expected_cash != engine_total:
-        raise ValueError("逐笔重算与引擎期末余额不一致，已停止回放")
-    return Tape(tuple(frames), tuple(events), engine_total, version, spec, market, span, tuple(bars), dataset)
+def market_file_digests(root, *names):
+    folder = Path(root) / "market" / "ashares"
+    return tuple(sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                 for path in (folder / name for name in names))
 
 
-def record(spec=StrategySpec(), market=SYNTH, root=ROOT, span=None):
-    """Run the selected market and interval through the local backtest engine."""
-    from collections import defaultdict
+def equity_dataset(root, market, span, mode):
+    """Identify inputs shared by comparable strategies, independently of their parameters."""
+    import sys
+    import nautilus_trader as nt
+    import talib
+    from .diagnostics import fingerprint
+
+    if is_stock(market):
+        from . import adjust, nautilus_ashare as engine
+        from .bulk import market_snapshot
+        from .series import cn_metadata, native, verified_cn_digest
+
+        with market_snapshot(root):
+            feeds = cn_metadata(root, market)
+            if base := native(span.period):
+                if base not in feeds:
+                    return ""
+            digest = verified_cn_digest(root, market, base, feeds[base])
+            source = adjust.dataset_tag(root, digest, mode, market)
+            prior = verified_cn_digest(root, market, "1d", feeds["1d"]) if base != "1d" else None
+            references = market_file_digests(root, "suspensions.csv", "universe.csv")
+            source = fingerprint([source, prior, references])
+            bounds = _window(root, market, span, (source, feeds[base]["start"], feeds[base]["end"]))
+        rules = (engine.START_CASH, engine.COMMISSION, engine.MIN_COMMISSION, engine.STAMP_TAX,
+                 engine.SLIPPAGE, engine.REBALANCE_BAND, engine.limit_pct(market),
+                 engine.lot_size_for(market), talib.__version__)
+    elif is_global_stock(market):
+        from .global_store import global_folder, global_metadata, global_native_period, verified_global_digest
+        from .market_commit import snapshot
+
+        with snapshot(global_folder(root, market)):
+            feeds = global_metadata(root, market)
+            base = global_native_period(span.period, feeds)
+            if base not in feeds:
+                return ""
+            source = verified_global_digest(root, market, base, feeds[base])
+            bounds = _window(root, market, span, source)
+        rules = (START, global_currency(market), GLOBAL_ORDER_SHARES, "auto", talib.__version__)
+    else:
+        return ""
+    identity = [market, base, span.period, span.start, span.end, bounds, source, rules,
+                nt.__version__, sys.version_info[:3], _execution_code(is_stock(market))]
+    return "equity:" + fingerprint(identity)
+
+
+def _record_global_ema(spec, market, root, span, adjust, *, study=False):
     from decimal import Decimal
-
     import nautilus_trader as nt
     from nautilus_trader.backtest import BacktestEngine
     from nautilus_trader.common import LogLevel
     from nautilus_trader.config import BacktestEngineConfig, LoggerConfig, StrategyConfig
     from nautilus_trader.execution import MakerTakerFeeModel
-    from nautilus_trader.indicators import ExponentialMovingAverage
     from nautilus_trader.model import (
-        AccountType, Currency, CurrencyPair, Equity, InstrumentId, Money,
-        OmsType, OrderSide, Price, Quantity, QuoteTick, Symbol, Venue,
+        AccountType, Currency, Equity, InstrumentId, Money, OmsType,
+        OrderSide, Price, Quantity, QuoteTick, Symbol, Venue,
     )
     from nautilus_trader.trading import Strategy
 
-    span = span or Span.default(market)
-    bars = candles(root, market, span)
+    from .agent_check import price_frame
+    from .ashare_ema import _ema_plan
+    from .assistant_tape import AssistantTape
+    from .global_store import global_folder
+    from .market_commit import snapshot
+    from .strategy_signals import record_signals
+
+    with snapshot(global_folder(root, market)):
+        bars = candles(root, market, span)
+        dataset = equity_dataset(root, market, span, adjust)
     if not bars:
         raise ValueError("所选时段没有行情，请改选交易日")
-    stock = is_stock(market)
-    currency = Currency.from_str("CNY" if stock else "USD")
-    venue = Venue("SIM")
-    units, decimals = (100, 2) if stock else (UNITS, 5)
-    size = quantity(market) if stock else UNITS
-    if stock:
-        instrument = Equity(
-            instrument_id=InstrumentId.from_str(f"{market[2:]}.SIM"), raw_symbol=Symbol(market[2:]),
-            currency=currency, price_precision=2, price_increment=Price.from_str("0.01"),
-            ts_event=0, ts_init=0, lot_size=Quantity.from_int(size),
-        )
-    else:
-        instrument = CurrencyPair(
-            instrument_id=InstrumentId.from_str("EUR/USD.SIM"), raw_symbol=Symbol("EUR/USD"),
-            base_currency=Currency.from_str("EUR"), quote_currency=currency, price_precision=5,
-            size_precision=0, price_increment=Price.from_str("0.00001"),
-            size_increment=Quantity.from_int(1), lot_size=Quantity.from_int(1000),
-            margin_init=Decimal("0.03"), margin_maint=Decimal("0.03"), ts_event=0, ts_init=0,
-        )
-    pair = instrument.id
-    data, expected, observations = [], {}, []
-    depth = Quantity.from_int(1_000_000)
-    for bar in bars:
-        start = int(bar.time.timestamp()) * 1_000_000_000
-        end = int(bar.end.timestamp()) * 1_000_000_000 - 1
-        for ts, bid, ask, closing in ((start, bar.open, bar.ask_open or bar.open, False),
-                                      (end, bar.close, bar.ask_close or bar.close, True)):
-            data.append(QuoteTick(pair, Price(bid / units, precision=decimals),
-                                  Price(ask / units, precision=decimals), depth, depth, ts, ts))
-            expected[ts] = bar.time, bid, ask, closing
 
-    class ReplayEMA(Strategy):
+    frame = price_frame(bars)
+    plan = _ema_plan(spec)
+    if study and len(frame) <= plan.min_bars:
+        return StudyPreview(market, spec, span, tuple(bars))
+    plan.require_ready(frame, unit="日线" if span.period == "1d" else f"{span.period} K 线")
+    targets = plan.function(frame).to_numpy()
+
+    currency_code = global_currency(market)
+    currency = Currency.from_str(currency_code)
+    venue = Venue("SIM")
+    instrument = Equity(
+        instrument_id=InstrumentId.from_str(f"{market[2:]}.SIM"),
+        raw_symbol=Symbol(market[2:]),
+        currency=currency,
+        price_precision=2,
+        price_increment=Price.from_str("0.01"),
+        ts_event=0,
+        ts_init=0,
+        lot_size=Quantity.from_int(GLOBAL_ORDER_SHARES),
+    )
+
+    depth = Quantity.from_int(1_000_000)
+    quotes, expected = [], {}
+    for idx, bar in enumerate(bars):
+        start_ns = int(bar.time.timestamp()) * 1_000_000_000
+        end_ns = int(bar.end.timestamp()) * 1_000_000_000 - 1
+        for ts, px_cents, closing in ((start_ns, bar.open, False), (end_ns, bar.close, True)):
+            px = Price(px_cents / 100, precision=2)
+            quotes.append(QuoteTick(instrument.id, px, px, depth, depth, ts, ts))
+            expected[ts] = (idx, px_cents, closing)
+
+    class GlobalEMA(Strategy):
         def __init__(self):
             super().__init__(StrategyConfig())
-            self.fast = ExponentialMovingAverage(spec.fast)
-            self.slow = ExponentialMovingAverage(spec.slow)
-            self.pending = None
-
-            self.buy_day = None
+            self.seen_closes = 0
 
         def on_start(self):
-            self.subscribe_quotes(pair)
+            self.subscribe_quotes(instrument.id)
 
         def on_quote(self, tick):
-            stamp, bid, ask, closing = expected[tick.ts_event]
-            if not closing:
-                if market != SYNTH and self.pending is not None and (stock or len(observations) < len(bars) - 1):
-                    self.set_target(self.pending, stamp)
+            idx, _, closing = expected[tick.ts_event]
+            if closing:
+                self.seen_closes += 1
                 return
-            self.fast.update_raw(bid / units)
-            self.slow.update_raw(bid / units)
-            ready = self.fast.initialized and self.slow.initialized
-            observations.append((stamp, bid, self.fast.value, self.slow.value, ready, ask if market == FXCM else None))
-            if ready:
-                self.pending = self.fast.value >= self.slow.value
+            want = GLOBAL_ORDER_SHARES if targets[idx] > 0 else 0
+            held = round(float(self.portfolio.net_position(instrument.id)))
+            if held < want:
+                self.submit_order(self.order_factory.market(
+                    instrument.id, OrderSide.BUY, instrument.make_qty(Decimal(want - held)),
+                ))
+            elif held > want:
+                self.submit_order(self.order_factory.market(
+                    instrument.id, OrderSide.SELL, instrument.make_qty(Decimal(held - want)),
+                ))
 
-                if market == SYNTH and len(observations) < len(bars):
-                    self.set_target(self.pending, stamp)
-
-        def set_target(self, buy, stamp):
-            if stock:
-                if not buy:
-                    if self.portfolio.is_net_long(pair) and self.buy_day < stamp.date():
-                        self.close_all_positions(pair)
-                    return
-                if not self.portfolio.is_net_flat(pair):
-                    return
-                self.buy_day = stamp.date()
-            same_side = self.portfolio.is_net_long(pair) if buy else self.portfolio.is_net_short(pair)
-            if same_side:
-                return
-            if not self.portfolio.is_net_flat(pair):
-                self.close_all_positions(pair)
-            self.submit_order(self.order_factory.market(
-                pair, OrderSide.BUY if buy else OrderSide.SELL,
-                instrument.make_qty(Decimal(size)),
-            ))
-
-        def on_stop(self):
-            if not stock:
-                self.close_all_positions(pair)
-
+    strategy = GlobalEMA()
     engine = BacktestEngine(config=BacktestEngineConfig(
         logging=LoggerConfig(stdout_level=LogLevel.ERROR)))
     try:
         engine.add_venue(
-            venue=venue, oms_type=OmsType.NETTING, account_type=AccountType.CASH if stock else AccountType.MARGIN,
+            venue=venue, oms_type=OmsType.NETTING, account_type=AccountType.CASH,
             starting_balances=[Money(START, currency)], base_currency=currency,
             default_leverage=Decimal(1),
             fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
         )
         engine.add_instrument(instrument)
-        engine.add_data(data)
-        engine.add_strategy(ReplayEMA())
+        engine.add_data(quotes)
+        engine.add_strategy(strategy)
         engine.run()
+        if strategy.seen_closes != len(bars):
+            raise ValueError("引擎未收到全部历史报价")
         report = engine.generate_order_fills_report()
         account = engine.generate_account_report(venue=venue)
-        trades = defaultdict(list)
-        for row in report.itertuples():
-            if int(row.filled_qty) != size or row.side not in ("BUY", "SELL"):
-                raise ValueError("演示只支持完整成交")
-            side = 1 if row.side == "BUY" else -1
-            price = round(float(row.avg_px) * units)
-            stamp, bid, ask, _ = expected[row.ts_last.value]
-            if price != (ask if side == 1 else bid):
-                raise ValueError("成交与对应时刻的买卖报价不一致")
-            trades[stamp].append((side, price, bool(row.is_reduce_only)))
-        if len(observations) != len(bars):
-            raise ValueError("引擎未收到全部历史报价")
-        from .series import native
-        from .bulk import daily
-        meta = daily(root, market) if stock and native(span.period) == "1d" else None
-        return build_tape(observations, trades, Decimal(str(account.iloc[-1].total)),
-                          nt.__version__, spec, market, span, bars, meta["sha256"] if meta else "")
     finally:
         engine.dispose()
+
+    fills_by_idx = {}
+    for row in report.itertuples():
+        qty = round(float(row.filled_qty))
+        if qty != GLOBAL_ORDER_SHARES or row.side not in ("BUY", "SELL"):
+            raise ValueError("回测只支持完整固定股数成交")
+        idx, px_cents, _ = expected[row.ts_last.value]
+        if round(float(row.avg_px) * 100) != px_cents or idx in fills_by_idx:
+            raise ValueError("成交与对应时刻的开盘报价不一致")
+        fills_by_idx[idx] = (1 if row.side == "BUY" else -1, qty, px_cents / 100)
+
+    cash = float(START)
+    shares = 0
+    trades_count = 0
+    peak = float(START)
+    max_dd = 0.0
+    first_open = bars[0].open / 100
+    days = []
+    for idx, bar in enumerate(bars):
+        fill_obj = None
+        events = []
+        if idx in fills_by_idx:
+            side, qty, px = fills_by_idx[idx]
+            cash -= side * qty * px
+            shares += side * qty
+            trades_count += 1
+            fill_obj = {"side": side, "shares": qty, "price": px, "fee": 0.0}
+            verb = "买入" if side > 0 else "卖出"
+            events.append(f"{verb} {qty:,} 股 @ {px:,.2f} {currency_code}")
+        close_px = bar.close / 100
+        equity = round(cash + shares * close_px, 2)
+        peak = max(peak, equity)
+        dd_pct = (peak - equity) / peak * 100 if peak > 0 else 0.0
+        max_dd = max(max_dd, dd_pct)
+        bench_equity = round(float(START) + (close_px - first_open) * GLOBAL_ORDER_SHARES, 2)
+        days.append({
+            "date": bar.time.date().isoformat(),
+            "interval": (bar.time.isoformat(), bar.end.isoformat()),
+            "open": bar.open / 100,
+            "high": bar.high / 100,
+            "low": bar.low / 100,
+            "close": close_px,
+            "volume": int(bar.volume or 0),
+            "target": float(targets[idx]),
+            "shares": shares,
+            "cash": round(cash, 2),
+            "equity": equity,
+            "trades": trades_count,
+            "fees_paid": 0.0,
+            "max_dd": round(max_dd, 4),
+            "blocked": 0,
+            "fill": fill_obj,
+            "events": events,
+            "benchmark_equity": bench_equity,
+            "actions": [],
+        })
+
+    engine_total = float(Decimal(str(account.iloc[-1].total)))
+    expected_total = round(cash + shares * (bars[-1].close / 100), 2)
+    if abs(round(cash, 2) - round(engine_total, 2)) > 0.02 and abs(expected_total - round(engine_total, 2)) > 0.02:
+        raise ValueError("逐笔重算与引擎期末账户余额不一致，已停止回放")
+
+    record_signals(days, plan.signals(frame), frame.date, 0)
+    checks = [("成交与账本", f"NautilusTrader 现金账户成交 {trades_count} 笔，期末现金 {cash:,.2f} {currency_code} 已核对。")]
+    return AssistantTape.from_days(market, plan, days, float(START), checks, span=span,
+                                   version=nt.__version__, dataset=dataset, template=spec)
+
+
+def record(spec=StrategySpec(), market="sh600519", root=ROOT, span=None, adjust="qfq", *, study=False):
+    """Run the selected equity market and interval through the unified NautilusTrader ledger."""
+    span = span or Span.default(market)
+    if is_stock(market):
+        from .ashare_ema import record_ema
+        return record_ema(spec, market, root, span, adjust, study=study)
+    if is_global_stock(market):
+        return _record_global_ema(spec, market, root, span, adjust, study=study)
+    raise ValueError("未知市场，请先选择已导入的 A 股或港美股标的")

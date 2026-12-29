@@ -1,4 +1,4 @@
-"""Run with python -m replay from nautilus-lab."""
+"""Run Assayer with python -m replay from the project directory."""
 import sys
 import time
 from threading import Event
@@ -7,6 +7,8 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.widgets import Static
 
+from . import APP_NAME
+from .assistant_tape import AssistantTape
 from .player import Player
 from .screen import Screen
 from .tape import record
@@ -18,12 +20,12 @@ from .shortcuts import ASSISTANT_MODES, event_key
 from .workspace import ROOT, Result, Workspace, load_frames
 from .stocks import Stock, refresh_directory
 from .import_cn import import_stock
-from .bulk import BulkJob, import_all, export_all, update_examples
+from .bulk import BulkJob, import_all, export_all
 from .daily_patch import sync_from_feed
 
 
 class ReplayApp(App):
-    TITLE = "Quant Lab"
+    TITLE = APP_NAME
     CSS = """
     Screen { background: #07090b; color: #bec5cd; }
     #board { width: 100%; height: 100%; overflow: hidden hidden; }
@@ -51,6 +53,25 @@ class ReplayApp(App):
             await self.open_assistant("sample")
         if self.desk.store.root == ROOT and self.desk.store.pack:
             self.auto_sync_daily()
+        if self.desk.store.root == ROOT:
+            self.auto_sync_global()
+
+    @work(thread=True)
+    def auto_sync_global(self):
+        try:
+            from .global_market import sync_all_global
+            result = sync_all_global(self.desk.store.root)
+        except Exception:
+            self.call_from_thread(self._apply_global_sync, [], "港美股自动同步失败，请检查网络与本地行情后重试。", True)
+        else:
+            if result.message:
+                self.call_from_thread(self._apply_global_sync, result.saved, result.message, not result.complete)
+
+    def _apply_global_sync(self, saved, msg, error):
+        for item, meta in saved:
+            self.desk.store.register_global(item, meta)
+        self.desk.notify(msg, error)
+        self.redraw()
 
     @work(thread=True)
     def auto_sync_daily(self):
@@ -59,15 +80,23 @@ class ReplayApp(App):
             if changed:
                 store = Workspace(self.desk.store.root)
                 self.call_from_thread(self._apply_auto_sync, store, msg)
-        except Exception:
-            pass
+        except Exception as exc:
+            note = str(exc) if isinstance(exc, ValueError) else "A 股每日增量检查失败，可按 U 后按 G 重试。"
+            self.call_from_thread(self._notify_auto_sync_error, note)
+
+    def _notify_auto_sync_error(self, msg):
+        if self.desk.busy or self.player is not None:
+            return
+        self.desk.notify("A 股自动同步：" + msg, True)
+        self.redraw()
 
     def _apply_auto_sync(self, store, msg):
         if self.desk.busy or self.player is not None:
             return
         self.desk.store = store
         self.desk.auto_pair()
-        self.desk.notify(msg)
+        if not self.desk.error:
+            self.desk.notify(msg)
         self.redraw()
 
     def on_resize(self):
@@ -78,9 +107,10 @@ class ReplayApp(App):
         if self.player is None:
             self.view = Dashboard(self.desk, self.size.width, self.size.height)
         else:
-            stock = self.desk.store.stocks.get(self.player.tape.market)
+            market_name = self.desk.store.name(self.player.tape.market)
             self.view = Screen(self.player, self.size.width, self.size.height,
-                               stock.name if stock else None, shortcuts=self.desk.shortcuts)
+                               market_name, shortcuts=self.desk.shortcuts)
+            self.view.back_label = "工作台"
         self.board.update(self.view.render())
 
     def reset_clock(self):
@@ -146,6 +176,18 @@ class ReplayApp(App):
                 from .hithink_ui import HiThinkSettings
                 self.push_screen(HiThinkSettings(d.store), self.hithink_closed)
                 return
+            if request == "hithink_hub":
+                if d.store.global_equity:
+                    from .global_hub_ui import GlobalHub
+                    self.push_screen(GlobalHub(d.store), self.global_hub_closed)
+                else:
+                    from .hithink_hub_ui import HiThinkHub
+                    self.push_screen(HiThinkHub(d.store), self.hithink_hub_closed)
+                return
+            if request == "global_market":
+                from .global_ui import GlobalMarketModal
+                self.push_screen(GlobalMarketModal(d.store), self.global_closed)
+                return
             if request == "assistant":
                 self.open_assistant(ASSISTANT_MODES.get(key, "sample"))
                 return
@@ -159,8 +201,15 @@ class ReplayApp(App):
                           f"正在下载 {request.name}  {request.code.upper()}")
                 self.fetch_market(request)
             elif isinstance(request, Plan):
-                d.busy = "正在用 NautilusTrader 回测 " + request.name
-                self.prepare_plan(request)
+                if self.open_study:
+                    d.busy = "正在读取指标"
+                    self.prepare(d.spec)
+                else:
+                    d.busy = "正在用 NautilusTrader 回测 " + request.name
+                    self.prepare_plan(request)
+            elif isinstance(request, tuple) and request[0] == "plan_diff":
+                d.busy = "正在核对两次回放的首笔成交差异"
+                self.prepare_difference(request[1])
             elif request is not None:
                 d.busy = "正在读取保存的回放" if isinstance(request, Result) else "正在回测 " + request.label
                 self.prepare(request)
@@ -173,31 +222,54 @@ class ReplayApp(App):
 
         desk = self.desk
         screen = Assistant(desk.store.root, store=desk.store, initial=mode,
-                           shortcuts=desk.shortcuts, preset_plan=preset_plan)
+                           shortcuts=desk.shortcuts, preset_plan=preset_plan, save_run=self.save_plan_run)
         return self.push_screen(screen, self.assistant_closed)
 
     @work(thread=True, exclusive=True)
     def prepare_plan(self, plan):
         store = self.desk.store
         try:
-            from .agent_check import check
-            days, checks = [], []
-            check(plan, store, snapshots=days, checks=checks)
+            from .agent_check import run_plan
+            _, tape = run_plan(plan, store)
         except Exception as error:
             self.call_from_thread(self.failure, str(error))
         else:
-            self.call_from_thread(self.open_plan_replay, plan, tuple(days), tuple(checks))
+            self.call_from_thread(self.open_tape, tape, False)
 
-    def open_plan_replay(self, plan, days, checks):
-        from demo.demo_ashare import START_CASH
+    def save_plan_run(self, tape):
+        result = self.desk.store.save_run(tape)
+        self.desk.auto_pair()
+        self.desk.notify("已保存实验   /   4 对比   5 战绩")
+        return result
+
+    def open_plan_replay(self, tape):
         from .assistant_replay import AssistantReplay
 
         d = self.desk
-        d.busy = ""
-        market = d.store.market
-        screen = AssistantReplay(plan, market, d.store.name(market), days, START_CASH,
-                                 checks, d.shortcuts, d.store.speed)
+        screen = AssistantReplay(tape, d.store.name(tape.market), d.shortcuts, d.store.speed)
         self.push_screen(screen, lambda _: self.redraw())
+        self.redraw()
+
+    @work(thread=True, exclusive=True)
+    def prepare_difference(self, pair):
+        from .assistant_replay import first_different_fill
+
+        root = self.desk.store.root
+        try:
+            left, right = (load_frames(root, result) for result in pair)
+            index = first_different_fill(left, right)
+        except Exception as error:
+            self.call_from_thread(self.failure, str(error))
+        else:
+            self.call_from_thread(self.open_difference, left, right, index)
+
+    def open_difference(self, left, right, index):
+        from .assistant_replay import PlanDifference
+
+        d = self.desk
+        d.busy = ""
+        self.push_screen(PlanDifference(left, right, index, d.store.name(left.market),
+                                        d.shortcuts, d.store.speed), lambda _: self.redraw())
         self.redraw()
 
     def shortcuts_closed(self, _):
@@ -209,8 +281,37 @@ class ReplayApp(App):
         return super().check_action(action, parameters)
 
     def hithink_closed(self, job):
+        if isinstance(job, tuple) and len(job) == 2 and job[0] == "hub":
+            from .hithink_hub_ui import HiThinkHub
+            self.push_screen(HiThinkHub(self.desk.store, api_key=job[1]), self.hithink_hub_closed)
+            return
         if job is not None:
             self.start_bulk(job)
+        self.redraw()
+
+    def hithink_hub_closed(self, result):
+        if isinstance(result, tuple) and len(result) == 2 and result[0] == "global_hub":
+            from .global_hub_ui import GlobalHub
+            self.push_screen(GlobalHub(self.desk.store, symbol=result[1]), self.global_hub_closed)
+            return
+        self.redraw()
+
+    def global_hub_closed(self, result):
+        if isinstance(result, tuple) and len(result) == 2 and result[0] == "hithink_hub":
+            from .hithink_hub_ui import HiThinkHub
+            self.push_screen(HiThinkHub(self.desk.store), self.hithink_hub_closed)
+            return
+        self.redraw()
+
+    def global_closed(self, result):
+        if isinstance(result, tuple) and len(result) == 2:
+            kind, value = result
+            if kind == "select" and value in self.desk.store.catalog:
+                self.desk.select_stock(value)
+            elif kind == "hub":
+                from .global_hub_ui import GlobalHub
+                self.push_screen(GlobalHub(self.desk.store, symbol=value), self.global_hub_closed)
+                return
         self.redraw()
 
     def start_bulk(self, job):
@@ -262,11 +363,6 @@ class ReplayApp(App):
                 import_all(root, progress=progress, stop=self.cancel_job, hithink_key=job.api_key)
             else:
                 import_all(root, job.path, progress, self.cancel_job)
-            note = ""
-            try:
-                update_examples(root, progress)
-            except Exception:
-                note = "示例生成失败，行情已导入，可手动回测"
             store = Workspace(root)
         except Exception as error:
             if job.action == "hithink" and not isinstance(error, ValueError):
@@ -274,7 +370,7 @@ class ReplayApp(App):
             else:
                 self.call_from_thread(self.failure, str(error))
         else:
-            self.call_from_thread(self.bulk_done, store, None, note)
+            self.call_from_thread(self.bulk_done, store, None, "")
 
     def bulk_done(self, store, path, note):
         d = self.desk
@@ -284,7 +380,7 @@ class ReplayApp(App):
             d.store = store
             d.cursor = 0
             d.auto_pair()
-            d.notify(note or f"全市场日线已核验并启用    {d.shortcuts.label('data', 's')} 选择股票", bool(note))
+            d.notify(note or f"全市场日线已核验并启用    {d.shortcuts.label('data', 's')} 选择股票")
         else:
             d.notify("离线包已导出，不含自选、策略和个人战绩")
         self.redraw()
@@ -332,7 +428,8 @@ class ReplayApp(App):
             saved = isinstance(request, Result)
             storage = self.desk.store
             tape = (load_frames(storage.root, request) if saved
-                    else record(request, storage.market, storage.root, storage.span))
+                    else record(request, storage.market, storage.root, storage.span, adjust=storage.adjust,
+                                study=self.open_study))
         except Exception as error:
             self.call_from_thread(self.failure, str(error))
         else:
@@ -340,12 +437,24 @@ class ReplayApp(App):
 
     def failure(self, message):
         self.desk.busy = ""
+        self.open_study = False
         self.desk.notify("操作失败  " + message.replace("\n", " "), True)
         self.redraw()
 
     def open_tape(self, tape, saved):
         d = self.desk
         d.busy = ""
+        if isinstance(tape, AssistantTape) and not tape.template:
+            if not saved:
+                try:
+                    self.save_plan_run(tape)
+                except (OSError, ValueError) as error:
+                    self.failure("实验保存失败  " + str(error))
+                    return
+                if d.tab != STRATEGIES:
+                    d.cursor = 0
+            self.open_plan_replay(tape)
+            return
         if not saved:
             try:
                 if not self.open_study:
@@ -401,6 +510,10 @@ class ReplayApp(App):
 
 
 def main():
+    if "--oos" in sys.argv[1:]:
+        from .oos_ui import ResearchApp
+        ResearchApp().run()
+        return
     ReplayApp(start_assistant="--assistant" in sys.argv[1:]).run()
 
 

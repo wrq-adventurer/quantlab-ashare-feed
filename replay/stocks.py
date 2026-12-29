@@ -7,6 +7,8 @@ from hashlib import sha256
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from . import HTTP_USER_AGENT
+
 DIRECTORY_URL = "https://www.cninfo.com.cn/new/data/szse_stock.json"
 SEEDS = {"sh600519": "贵州茅台", "sz000001": "平安银行"}
 FILTERS = ("全部", "自选", "本地", "沪市", "深市", "北交所")
@@ -15,6 +17,18 @@ EXCHANGES = {"sh": "沪市", "sz": "深市", "bj": "北交所"}
 
 def is_stock(code):
     return isinstance(code, str) and bool(re.fullmatch(r"(?:sh6[0-9]{5}|sz[03][0-9]{5}|bj92[0-9]{4})", code))
+
+
+def is_hk(code):
+    return isinstance(code, str) and bool(re.fullmatch(r"hk[0-9]{5}", code))
+
+
+def is_us(code):
+    return isinstance(code, str) and bool(re.fullmatch(r"us[A-Z][A-Z0-9\-]{0,9}", code))
+
+
+def is_global_stock(code):
+    return is_hk(code) or is_us(code)
 
 
 def quantity(code):
@@ -37,7 +51,7 @@ class Stock:
 
 
 def fetch(url):
-    request = Request(url, headers={"User-Agent": "QuantLab/1.0"})
+    request = Request(url, headers={"User-Agent": HTTP_USER_AGENT})
     try:
         with urlopen(request, timeout=10) as response:
             payload = response.read(4_000_001)
@@ -75,7 +89,7 @@ def parse_directory(raw):
 
 
 def refresh_directory(root):
-    from .workspace import write_json
+    from .file_io import write_json
     from .series import CST
     raw = fetch(DIRECTORY_URL)
     try:
@@ -89,11 +103,13 @@ def refresh_directory(root):
 
 
 def read_directory(root):
+    from .file_io import read_json
+
     path = root / "market/cn/directory.json"
     if not path.exists():
         return {code: Stock(code, name, short) for (code, name), short in
                 zip(SEEDS.items(), ("gzmt", "payh"))}, ""
-    info = json.loads(path.read_text("utf8"))
+    info = read_json(path)
     raw = info["data"].encode("utf-8")
     if sha256(raw).hexdigest() != info["sha256"]:
         raise ValueError("名录校验失败")

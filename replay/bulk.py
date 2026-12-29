@@ -6,7 +6,9 @@ import struct
 import subprocess
 import time
 import zipfile
+import zlib
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -15,6 +17,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
+from . import HTTP_USER_AGENT
+from .market_commit import link_or_copy, publish, snapshot, writer
 from .stocks import DIRECTORY_URL, fetch, parse_directory
 from .series import CST, daily_window_start
 
@@ -100,7 +104,7 @@ def download_daily(path, progress, stop):
             if proc.returncode:
                 raise ValueError("通达信下载中断，请重试或按 I 导入离线包")
     else:
-        with urlopen(Request(URL, headers={"User-Agent": "QuantLab/1.0"}), timeout=35) as response:
+        with urlopen(Request(URL, headers={"User-Agent": HTTP_USER_AGENT}), timeout=35) as response:
             with path.open("wb") as dest:
                 stream(response, dest, int(response.headers.get("Content-Length", 0)), progress, stop)
     if not zipfile.is_zipfile(path):
@@ -162,6 +166,11 @@ def coverage(stocks, entries):
                 exchanges=dict(Counter(code[:2] for code in entries)),
                 missing=sorted(stocks.keys()-entries.keys()),
                 lagging=sorted(k for k, r in entries.items() if r["end"] < latest))
+
+
+def require_latest_coverage(stocks, count):
+    if count < len(stocks) * 0.90:
+        raise ValueError(f"当日日线覆盖过低（{count}/{len(stocks)}），已停止更新。")
 
 
 def write_index(out, directory, stamp, stocks, entries, source="TDX"):
@@ -283,18 +292,24 @@ def prepare_pack(path, progress, stop):
 
 
 @lru_cache(maxsize=3)
-def cached_header(path, modified, size):
+def cached_header(path, modified, size, inode):
     with zipfile.ZipFile(path) as archive:
         return header(archive)
 
 
+def market_snapshot(root):
+    """Keep related price and factor reads on the same installed data."""
+    return snapshot((Path(root) / PACK).parent)
+
+
 def installed(root):
     path = Path(root) / PACK
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return {}, {}
-    return cached_header(path, stat.st_mtime_ns, stat.st_size)
+    with snapshot(path.parent):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return {}, {}
+        return cached_header(path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
 
 
 def daily(root, code):
@@ -304,17 +319,74 @@ def daily(root, code):
         return None
 
 
-def read_rows(root, code, meta):
+def _verified_member(archive, code, meta):
     row, _ = layout(meta["source"])
-    with zipfile.ZipFile(Path(root) / PACK) as archive:
-        raw = get_member(archive, code + ".bin", MAX_ROWS * row.size)
+    raw = get_member(archive, code + ".bin", MAX_ROWS * row.size)
     if sha256(raw).hexdigest() != meta["sha256"] or len(raw) != meta["count"] * row.size:
         raise ValueError(f"{code} 行情校验失败，请重新导入")
-    return row.iter_unpack(raw)
+    return raw
+
+
+def packed_rows(archive, code, meta):
+    import numpy as np
+    _, dtype = layout(meta["source"])
+    return np.frombuffer(_verified_member(archive, code, meta), dtype=dtype).reshape(-1, 6)
+
+
+def verified_daily_bytes(root, code, meta):
+    path = Path(root) / PACK
+    try:
+        with snapshot(path.parent), zipfile.ZipFile(path) as archive:
+            return _verified_member(archive, code, meta)
+    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        raise ValueError(f"{code} 行情包损坏，请重新导入") from exc
+
+
+def read_rows(root, code, meta):
+    return layout(meta["source"])[0].iter_unpack(verified_daily_bytes(root, code, meta))
+
+
+def check_sessions(root, path, stocks, index, after, stop):
+    from .market_history import SessionCheck
+    coverage = SessionCheck(root, after, index["latest"], stocks)
+    with zipfile.ZipFile(path) as archive:
+        for code in stocks:
+            check_cancel(stop)
+            meta = index["feeds"].get(code)
+            coverage.check(code, packed_rows(archive, code, meta) if meta else None)
+
+
+def _protect_history(target, incoming, index, progress, stop):
+    """Price corrections and new bars are allowed. Every retained date must survive."""
+    lower = daily_window_start(index["latest"])
+    cutoff = int(lower.replace("-", ""))
+    with zipfile.ZipFile(target) as previous, zipfile.ZipFile(incoming) as candidate:
+        _, old = header(previous)
+        if old["latest"] > index["latest"]:
+            raise ValueError("新文件的末日早于现有整包，已保留原有数据")
+        total = len(old["feeds"])
+        for i, (code, meta) in enumerate(old["feeds"].items(), 1):
+            check_cancel(stop)
+            if i % 100 == 0 or i == total:
+                progress("核对近 10 年逐股历史覆盖", i, total)
+            new = index["feeds"].get(code)
+            if meta["end"] < lower or new == meta:
+                continue
+            dates = packed_rows(previous, code, meta)[:, 0]
+            retained = dates[dates.searchsorted(cutoff):]
+            if not len(retained):
+                continue
+            if not new:
+                raise ValueError(f"新整包缺少 {code} 的历史行情，已保留原有数据")
+            available = packed_rows(candidate, code, new)[:, 0]
+            missing = set(retained.tolist()).difference(available.tolist())
+            if missing:
+                raise ValueError(f"新整包缺少 {code} 在 {day_string(min(missing))} 的行情，已保留原有数据")
+    return old["latest"]
 
 
 def report(folder, stocks, index):
-    from .workspace import write_json
+    from .file_io import write_json
     write_json(folder / "coverage.json", {k: v for k, v in index.items() if k != "feeds"})
     with (folder / "coverage.csv").open("w", newline="", encoding="utf-8-sig") as out:
         writer = csv.writer(out)
@@ -327,17 +399,64 @@ def report(folder, stocks, index):
                              meta.get("count", 0), meta.get("start", ""), meta.get("end", ""), status])
 
 
+@contextmanager
+def stage_update(root, progress, stop):
+    """Build a private market view for reports and examples, then publish once."""
+    from . import adjust
+
+    folder = (root / PACK).parent
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=folder.parent, prefix=".stage-") as scratch:
+        stage = Path(scratch)
+        prepared = (stage / PACK).parent
+        prepared.mkdir(parents=True)
+        references = ("suspensions.csv", "universe.csv")
+        for name in (*references, "calendar.csv"):
+            if (folder / name).is_file():
+                link_or_copy(folder / name, prepared / name)
+        yield stage
+        check_cancel(stop)
+        paths = (PACK, adjust.ADJ_FILE)
+        files = {path.name: stage / path for path in paths if (stage / path).is_file()}
+        if not files:
+            return
+        for name in references:
+            dest, src = prepared / name, folder / name
+            if dest.is_file() and (not src.exists() or dest.read_bytes() != src.read_bytes()):
+                files[name] = dest
+        for path in paths:
+            if path.name not in files and (root / path).is_file():
+                link_or_copy(root / path, stage / path)
+        if adjust.ADJ_FILE.name in files:
+            try:
+                previous = adjust.load(root)[0]
+            except ValueError:
+                previous = {}  # A valid archive can replace an unreadable local file.
+            adjust.check_history(previous, adjust.load(stage)[0], installed(stage)[1]["latest"])
+        if PACK.name in files:
+            report(prepared, *installed(stage))
+            for name in ("coverage.json", "coverage.csv"):
+                files[name] = prepared / name
+        update_examples(stage, progress)
+        files["examples.json"] = prepared / "examples.json"
+        check_cancel(stop)
+        publish(folder, files)
+        cached_header.cache_clear()
+        adjust.clear_cache()
+
+
+@writer("ashares")
 def import_all(root, source=None, progress=silent, stop=None, *, hithink_key=None):
     """Download or stage a local ZIP. A failed or interrupted job cannot replace active data."""
+    from . import adjust
+
     root = Path(root)
     target = root / PACK
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=target.parent, prefix=".stage-") as scratch:
-        folder = Path(scratch)
+    with stage_update(root, progress, stop) as folder:
         src = folder / "input.zip"
         ready = folder / "out.qlpack"
         if hithink_key is not None:
-            from .hithink import stage_market
+            from .hithink_pack import stage_market
             stage_market(root, src, hithink_key, progress, stop)
         elif source:
             path = Path(source)
@@ -357,7 +476,8 @@ def import_all(root, source=None, progress=silent, stop=None, *, hithink_key=Non
             progress("载入巨潮 A 股名录", 0, 0)
             listing = root / "market/cn/directory.json"
             if source and listing.exists():
-                local = json.loads(listing.read_text("utf8"))
+                from .file_io import read_json
+                local = read_json(listing)
                 directory = local["data"].encode("utf8")
                 stamp = local["date"]
                 if sha256(directory).hexdigest() != local["sha256"]:
@@ -368,29 +488,33 @@ def import_all(root, source=None, progress=silent, stop=None, *, hithink_key=Non
             build_pack(src, ready, directory, stamp, progress, stop)
         ready, stocks, index = prepare_pack(ready, progress, stop)
         check_cancel(stop)
+        ready.replace(folder / PACK)
+        if hithink_key is not None:
+            adjust.sync_from_hithink(folder, hithink_key, progress=progress, stop=stop)
+        previous = None
         if target.exists():
             try:
-                _, old = installed(root)
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, zipfile.BadZipFile):
-                old = {}
-            if old.get("latest", "") > index["latest"]:
-                raise ValueError("新文件的末日早于现有整包，已保留原有数据")
-        report(folder, stocks, index)
-        check_cancel(stop)
-        ready.replace(target)
-        cached_header.cache_clear()
-        for name in ("coverage.json", "coverage.csv"):
-            (folder/name).replace(target.parent / name)
+                previous = _protect_history(target, folder / PACK, index, progress, stop)
+            except (KeyError, TypeError, AttributeError, zipfile.BadZipFile) as exc:
+                raise ValueError("原整包无法核对，已停止覆盖并保留原有数据") from exc
+        if previous != index["latest"]:
+            require_latest_coverage(stocks, index["latest_count"])
+            if previous:
+                check_sessions(root, folder / PACK, stocks, index, previous, stop)
+            if (root / adjust.ADJ_FILE).is_file() and not (folder / adjust.ADJ_FILE).is_file():
+                raise ValueError("本地已安装复权因子，请使用配套的每日更新或同花顺整包，原行情已保留。")
     return index
 
 
 def update_examples(root, progress=silent):
     from .stocks import SEEDS
     from .tape import record
-    from .workspace import TEMPLATES, Result, write_json
+    from .file_io import write_json
+    from .results import Result, TEMPLATES
     result = {}
     for i, code in enumerate(SEEDS):
-        if daily(root, code):
+        meta = daily(root, code)
+        if meta and meta["count"] > max(spec.slow for spec in TEMPLATES):
             progress("计算双均线示例", i, len(SEEDS))
             result[code] = [asdict(Result.measure(record(spec, code, root))) for spec in TEMPLATES]
     write_json((root / PACK).with_name("examples.json"), result)
@@ -405,7 +529,7 @@ def export_all(root, progress=silent, stop=None):
     folder.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=folder) as scratch:
         temp = Path(scratch) / "daily.qlpack"
-        with source.open("rb") as infile, temp.open("wb") as dest:
+        with snapshot(source.parent), source.open("rb") as infile, temp.open("wb") as dest:
             stream(infile, dest, source.stat().st_size, progress, stop)
         temp, _, index = prepare_pack(temp, progress, stop)
         target = folder / ("A股日线-" + index["latest"] + ".qlpack")

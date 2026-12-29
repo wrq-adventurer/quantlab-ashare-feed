@@ -11,6 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from http.client import HTTPException
 
 from .agent_rules import INDICATORS, OPS, indicator_lines, parse_plan
+from .indicators import parameter_hint
 
 DEEPSEEK_MODEL = "deepseek-flash"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
@@ -42,6 +43,7 @@ SCHEMA = {
 
 _CATALOG = "\n".join(
     f"{name}({s.group})  线:{','.join(indicator_lines(name))}  默认参数:{list(s.params)}"
+    f"  参数要求:{parameter_hint(name)}"
     for name, s in INDICATORS.items()
 )
 
@@ -51,7 +53,8 @@ INSTRUCTIONS = f"""你是 A 股日线策略参数助手。将用户需求映射�
 buy 和 sell 各自包含 indicator, line, op, target, params：
 - op 仅限 gt(大于), lt(小于), cross_up(上穿), cross_down(下穿)。
 - line 可选该指标的输出线或 close；target 可选同指标输出线、prev_上轨/prev_下轨、ma5/ma10/ma20/ma60 或数值字符串（如 "30"）。
-- params 为数字数组，留空 [] 表示使用默认参数。不得编造回测结果。
+- params 为数字数组，留空 [] 表示使用默认参数。按顺序遵守每一项范围，周期和 0–8 的平滑类型均为整数。
+- 不得编造回测结果。
 若需求无法用以下 35 项指标表达，主字段 indicator 填 "unsupported"。
 例如 MACD 金叉买入死叉卖出半仓：
 {{"indicator":"MACD","buy":{{"indicator":"MACD","line":"DIF","op":"cross_up","target":"DEA","params":[12,26,9]}},"sell":{{"indicator":"MACD","line":"DIF","op":"cross_down","target":"DEA","params":[12,26,9]}},"exposure":50}}

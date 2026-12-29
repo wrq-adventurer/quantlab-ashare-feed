@@ -1,4 +1,6 @@
 """35-indicator offline strategy builder & optional AI assistant."""
+from dataclasses import replace
+
 from textual import work
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -11,10 +13,10 @@ from .agent_rules import (
     GROUPS,
     INDICATORS,
     PRESETS,
-    Condition,
-    Plan,
+    indicator_lines,
     saved_plans,
 )
+from .indicators import output_labels, parameter_hint, validate_params
 from .shortcuts import ASSISTANT_MODES, Shortcuts
 from .tape import StrategySpec
 
@@ -24,24 +26,41 @@ _ORDER = ("DONCHIAN", "EMA") + tuple(
 EXAMPLES = tuple(PRESETS[name] for name in _ORDER)
 MODE_KEYS = {mode: key for key, mode in ASSISTANT_MODES.items()}
 _GROUP_IDS = {f"grp_{i}": g for i, g in enumerate(GROUPS)}
+_BUILDER_FIELDS = ("b_params", "b_sell_params", "b_buy", "b_sell", "b_exp")
+_PLAN_ACTIONS = ("check", "oos", "source", "save", "transfer")
 
 
 def _parse_params_text(indicator: str, text: str) -> tuple:
-    study = INDICATORS[indicator]
     raw = text.strip()
-    if not raw:
-        return study.params
-    parts = [p.strip() for p in raw.replace("，", ",").split(",") if p.strip()]
-    if len(parts) != len(study.params):
-        raise ValueError(f"{indicator} 需要 {len(study.params)} 个参数，用逗号分隔。")
-    parsed = []
-    for default, token in zip(study.params, parts):
-        try:
-            val = int(token) if isinstance(default, int) else float(token)
-        except ValueError:
-            raise ValueError(f"参数「{token}」格式无效。") from None
-        parsed.append(val)
-    return tuple(parsed)
+    parts = [p.strip() for p in raw.replace("，", ",").split(",")] if raw else []
+    return validate_params(indicator, parts, from_text=True)
+
+
+def _target_text(rule):
+    if rule.indicator in ("MA", "EMA", "VOL"):
+        return rule.display_name(rule.target)
+    return rule.target
+
+
+def _target_token(rule, text, params):
+    if text == _target_text(rule):
+        return rule.target  # Keep the same output slot when only the periods changed.
+    if rule.indicator in ("MA", "EMA", "VOL") and len(params) == len(rule.params):
+        prefix = "prev_" if text.startswith(("昨日", "prev_")) else ""
+        label = text.removeprefix("昨日").removeprefix("prev_")
+        labels = output_labels(rule.indicator, params)
+        if label in labels:
+            return prefix + indicator_lines(rule.indicator)[labels.index(label)]
+    return text
+
+
+def _edit_rule(rule, params_text, target_text, side):
+    try:
+        params = _parse_params_text(rule.indicator, params_text)
+        target = _target_token(rule, target_text, params)
+        return replace(rule, params=params, target=target)
+    except ValueError as exc:
+        raise ValueError(f"{side}条件 · {exc}") from None
 
 
 class Assistant(ModalScreen):
@@ -85,9 +104,11 @@ class Assistant(ModalScreen):
     Assistant #instructions { height: auto; color: #9aabbd; }
     Assistant #builder { height: 6; }
     Assistant #builder_groups { height: 2; margin: 0; }
+    Assistant #sync_params { width: 12; height: 1; margin: 0; }
     Assistant #builder_labels { height: 1; margin: 0; color: #8c9fb3; }
     Assistant #builder_labels Static { width: 1fr; padding: 0 1; }
     Assistant #builder_labels #lbl_spacer { width: 11; padding: 0; }
+    Assistant #builder_labels #lbl_exp, Assistant #b_exp { width: 8; }
     Assistant #builder_fields { height: 3; }
     Assistant #connection { height: 6; }
     Assistant Input { width: 1fr; background: #111b25; border: solid #2e4054; padding: 0 1; }
@@ -102,31 +123,33 @@ class Assistant(ModalScreen):
     Assistant #note.error { color: #ffad92; }
     """
 
-    def __init__(self, root, *, store=None, sandbox_code=None, initial="sample", shortcuts=None, preset_plan=None):
+    def __init__(self, root, *, store=None, initial="sample", shortcuts=None,
+                 preset_plan=None, save_run=None, oos_only=False):
         super().__init__()
+        self.oos_only = oos_only
         self.initial = initial
         self.preset_plan = preset_plan
         self.root = root
         self.shortcuts = shortcuts or Shortcuts(root)
         self.store = store
-        self.sandbox_code = sandbox_code
+        self.save_run = save_run
         self.plan = None
         self.provider = None
         self.mode_name = "sample"
-        self.busy = self.checked = self.closing = False
+        self.busy = self.closing = False
         self.example_index = self.history_index = -1
         self.history = []
         self.sent_fields = None
-        self.replay_days = ()
-        self.replay_checks = ()
+        self.replay_tape = None
 
     def cap(self, mode):
         return self.shortcuts.label("assistant", MODE_KEYS[mode])
 
     def compose(self):
-        label = self.sandbox_code or (self.store.market[2:] if self.store and self.store.stock else "未选股")
+        label = self.store.market[2:] if self.store and self.store.stock else "未选股"
         with Vertical(id="assistant"):
-            yield Static(f"策略搭建器（35 项指标）   /   A 股日线  {label}             Esc 返回", id="head")
+            yield Static("Assayer  /  严格 OOS  ·  仅连接评估端任务     Esc 退出" if self.oos_only else
+                         f"策略搭建器（35 项指标）   /   A 股日线  {label}             Esc 返回", id="head")
             with Horizontal(id="toolbar"):
                 yield Button(f"{self.cap('sample')} 35指标", id="sample")
                 yield Button(f"{self.cap('codex')} Codex", id="codex")
@@ -146,14 +169,17 @@ class Assistant(ModalScreen):
                             id=f"grp_{idx}",
                             classes="grp_select",
                         )
+                    yield Button("买参→卖参", id="sync_params", tooltip="将买入参数复制到卖出参数，应用后生效")
                 with Horizontal(id="builder_labels"):
-                    yield Static("周期参数", markup=False)
+                    yield Static("买入参数", markup=False)
+                    yield Static("卖出参数", markup=False)
                     yield Static("买入目标", markup=False)
                     yield Static("卖出目标", markup=False)
-                    yield Static("仓位%", markup=False)
+                    yield Static("仓位%", id="lbl_exp", markup=False)
                     yield Static("", id="lbl_spacer", markup=False)
                 with Horizontal(id="builder_fields"):
-                    yield Input(id="b_params", placeholder="参数 如 14", max_length=40)
+                    yield Input(id="b_params", placeholder="买入参数")
+                    yield Input(id="b_sell_params", placeholder="卖出参数")
                     yield Input(id="b_buy", placeholder="买目标", max_length=24)
                     yield Input(id="b_sell", placeholder="卖目标", max_length=24)
                     yield Input(id="b_exp", placeholder="仓位%", max_length=4)
@@ -176,7 +202,9 @@ class Assistant(ModalScreen):
             with Horizontal(id="commands"):
                 yield Button(f"{self.cap('source')} 源码", id="source")
                 yield Button(f"{self.cap('check')} 回测", id="check")
-                yield Button(self.cap("save") + (" 应用" if self.sandbox_code else " 保存"), id="save")
+                if not self.oos_only:
+                    yield Button("严格 OOS", id="oos")
+                yield Button(self.cap("save") + " 保存", id="save")
                 yield Button("转 EMA", id="transfer")
                 yield Button("返回", id="back")
 
@@ -213,54 +241,55 @@ class Assistant(ModalScreen):
                 else:
                     sel.clear()
                     sel.set_class(False, "picked")
-        p_inp = self.query_one("#b_params", Input)
-        if INDICATORS[plan.indicator].params:
-            p_inp.value = ",".join(str(x) for x in plan.buy.params)
-            p_inp.placeholder = "参数"
-            p_inp.disabled = self.busy
-        else:
-            p_inp.value = ""
-            p_inp.placeholder = "无参数"
-            p_inp.disabled = True
-        self.query_one("#b_buy", Input).value = plan.buy.target
-        self.query_one("#b_sell", Input).value = plan.sell.target
+        for selector, rule in (("#b_params", plan.buy), ("#b_sell_params", plan.sell)):
+            field = self.query_one(selector, Input)
+            field.tooltip = parameter_hint(rule.indicator)
+            field.value = ",".join(map(str, rule.params))
+            field.placeholder = "参数" if rule.params else "无参数"
+        self.query_one("#b_buy", Input).value = _target_text(plan.buy)
+        self.query_one("#b_sell", Input).value = _target_text(plan.sell)
         self.query_one("#b_exp", Input).value = str(plan.exposure)
+        self.applied_fields = self._builder_fields()
+
+    def _builder_fields(self):
+        return tuple(self.query_one("#" + name, Input).value.strip() for name in _BUILDER_FIELDS)
+
+    def _can_sync(self):
+        return bool(self.plan and self.plan.buy.params and self.plan.buy.indicator == self.plan.sell.indicator)
 
     def _buttons(self):
         primary = None
         if self.plan:
-            primary = "save" if self.checked else "check"
+            primary = "save" if self.replay_tape else "check"
         elif self.provider:
             primary = "send"
         for button in self.query(Button):
             action = button.id
             if action == "check":
-                button.label = f"{self.cap('check')} {'回放' if self.replay_days else '回测'}"
+                button.label = f"{self.cap('check')} " + ("OOS" if self.oos_only else
+                                                         "回放" if self.replay_tape else "回测")
             disabled = self.busy and action != "back"
-            if action in ("check", "source", "save", "transfer"):
+            if action in _PLAN_ACTIONS:
                 disabled |= self.plan is None
-            if action == "save" and self.sandbox_code:
-                disabled |= not self.checked
+            if action == "sync_params":
+                disabled |= not self._can_sync()
             if action == "transfer":
-                button.display = bool(not self.sandbox_code and self.plan and self.plan.ema_periods)
+                button.display = bool(not self.oos_only and self.plan and self.plan.ema_periods)
             button.disabled = disabled
             button.set_class(action == primary and not disabled, "primary")
         for field in self.query(Input):
-            if field.id == "b_params" and self.plan and not INDICATORS[self.plan.indicator].params:
-                field.disabled = True
-            else:
-                field.disabled = self.busy
+            field.disabled = self.busy or bool(self.plan and (
+                (field.id == "b_params" and not self.plan.buy.params)
+                or (field.id == "b_sell_params" and not self.plan.sell.params)))
         for sel in self.query(Select):
             sel.disabled = self.busy
 
     def _preview(self, plan, origin=""):
         self.plan = plan
         self.sent_fields = self._fields() if plan and self.provider else None
-        self.checked = False
-        self.replay_days = ()
-        self.replay_checks = ()
+        self.replay_tape = None
         if plan:
-            study = INDICATORS[plan.indicator]
+            study = plan.study
             title = f"{origin}   /   {plan.name}"
             summary = (f"指标说明：{study.hint}\n"
                        f"{plan.description}\n"
@@ -295,7 +324,7 @@ class Assistant(ModalScreen):
         model.placeholder = ("模型 · " + agent.DEEPSEEK_MODEL if mode == "deepseek"
                              else "模型 ID（可留空，使用 Codex CLI 默认模型）")
         info = {
-            "sample": f"免 AI 离线搭建 · 选分组/指标，改参数、买卖目标或仓位后点「应用」，再按 {self.cap('check')} 回测。",
+            "sample": "买卖参数独立编辑。「买参→卖参」仅复制参数，点「应用」生效。",
             "recent": f"按 {self.cap('recent')} 浏览已保存的策略。",
             "codex": "由使用者安装并登录 Codex CLI。发送后在临时目录运行。",
             "deepseek": "使用本次输入的 Key 或 DEEPSEEK_API_KEY。密钥不写入文件。",
@@ -312,21 +341,12 @@ class Assistant(ModalScreen):
         if not self.plan:
             return
         try:
-            params = _parse_params_text(self.plan.indicator, self.query_one("#b_params", Input).value)
-            buy_tgt = self.query_one("#b_buy", Input).value.strip()
-            sell_tgt = self.query_one("#b_sell", Input).value.strip()
-            exp_txt = self.query_one("#b_exp", Input).value.strip()
+            buy_text, sell_text, buy, sell, exp_txt = self._builder_fields()
+            buy_rule = _edit_rule(self.plan.buy, buy_text, buy, "买入")
+            sell_rule = _edit_rule(self.plan.sell, sell_text, sell, "卖出")
             if not exp_txt.isdigit():
                 raise ValueError("仓位必须是 1–100 的整数。")
-            exposure = int(exp_txt)
-            updated = Plan(
-                indicator=self.plan.indicator,
-                buy=Condition(self.plan.buy.indicator, self.plan.buy.line,
-                              self.plan.buy.op, buy_tgt, params),
-                sell=Condition(self.plan.sell.indicator, self.plan.sell.line,
-                               self.plan.sell.op, sell_tgt, params),
-                exposure=exposure,
-            )
+            updated = replace(self.plan, buy=buy_rule, sell=sell_rule, exposure=int(exp_txt))
         except ValueError as exc:
             self._status(str(exc), True)
             return
@@ -340,7 +360,7 @@ class Assistant(ModalScreen):
 
     def on_input_submitted(self, event: Input.Submitted):
         event.stop()
-        if event.input.id in ("b_params", "b_buy", "b_sell", "b_exp"):
+        if event.input.id in _BUILDER_FIELDS:
             self._apply_builder()
         elif event.input.id == "prompt":
             self.query_one("#send").focus()
@@ -360,76 +380,121 @@ class Assistant(ModalScreen):
     def action_choose(self, mode):
         if mode == "back":
             self.action_leave()
+        elif self.busy or self.closing:
             return
-        if self.busy or self.closing:
-            return
-        if mode == "apply_cfg":
+        elif mode == "sync_params" and self._can_sync():
+            self._copy_buy_params()
+        elif mode == "apply_cfg":
             self._apply_builder()
-            return
-        if mode in ("codex", "deepseek", "sample", "recent"):
-            self._mode(mode)
-            if self.provider:
-                self._preview(None)
-                self._status("点「发送生成」才发送需求和规则，可能计费。请勿输入隐私。")
-                self.query_one("#prompt").focus()
-            elif mode == "sample":
-                self._select_index(self.example_index + 1)
-            else:
-                if self.history_index < 0:
-                    self.history = list(saved_plans(self.root))
-                if not self.history:
-                    self._preview(None)
-                    self._status(f"还没有保存的方案。按 {self.cap('sample')} 使用 35 项指标搭建。")
-                    return
-                self.history_index = (self.history_index + 1) % len(self.history)
-                self._preview(self.history[self.history_index], f"本地 {self.history_index + 1}/{len(self.history)}")
-                self._status(f"已加载策略参数。按 {self.cap('check')} 回测，查看模拟结果。")
+        elif mode in ("codex", "deepseek", "sample", "recent"):
+            self._choose_mode(mode)
         elif mode == "send" and self.provider:
-            prompt, model = self._fields()
-            if not prompt:
-                self._status("请先输入策略需求。", True)
-                return
-            key = self.query_one("#secret", Input)
-            token = key.value if self.provider == "deepseek" else ""
-            key.value = ""
+            self._send_request()
+        elif mode in _PLAN_ACTIONS and self.plan:
+            self._plan_action(mode)
+
+    def _copy_buy_params(self):
+        text = self.query_one("#b_params", Input).value
+        try:
+            params = _parse_params_text(self.plan.buy.indicator, text)
+        except ValueError as exc:
+            self._status(f"买入条件 · {exc}", True)
+            return
+        self.query_one("#b_sell_params", Input).value = ",".join(map(str, params))
+        self._status("已复制买入参数，卖出目标保留。请点「应用」确认。")
+
+    def _choose_mode(self, mode):
+        self._mode(mode)
+        if self.provider:
             self._preview(None)
-            self._start("正在请求策略参数…  Esc 可离开，已发送的请求可能继续处理。")
-            self._run(self.provider, prompt, model, token)
-        elif self.plan:
-            if mode == "source":
-                source = self.query_one("#code", Static)
-                source.display = not source.display
-                source.update(self.plan.source() if source.display else "")
-                self.query_one("#review").focus()
-                self.query_one("#review").scroll_home(animate=False)
-                self._status(f"↑ ↓ 滚动阅读，{self.cap('source')} 收起。脚本由 35 指标本地引擎生成。"
-                             if source.display else "已收起源码。")
-            elif mode == "check":
-                if self.replay_days:
-                    self._open_replay()
-                    return
-                self.checked = False
-                self.query_one("#results", Static).update("")
-                self.query_one("#code").display = False
-                self._start("正在用 NautilusTrader 回测并核对未来数据、账本费用和跨股票复现性…")
-                self._run(None, plan=self.plan)
-            elif mode == "save":
-                if self.sandbox_code and not self.checked:
-                    self._status(f"请先按 {self.cap('check')} 完成本地检查。", True)
-                    return
-                try:
-                    path = self.plan.save(self.root)
-                except OSError:
-                    self._status("保存失败，请检查 workspace 目录权限和可用空间。", True)
-                    return
-                if self.sandbox_code:
-                    self.action_leave(path)
-                else:
-                    self.history_index = -1
-                    self._status("已保存到 workspace/agent_strategies/" + path.name)
-            elif mode == "transfer" and not self.sandbox_code and self.plan.ema_periods:
-                fast, slow = self.plan.ema_periods
-                self.action_leave(StrategySpec("EMA 参数副本", fast, slow))
+            self._status("点「发送生成」才发送需求和规则，可能计费。请勿输入隐私。")
+            self.query_one("#prompt").focus()
+        elif mode == "sample":
+            self._select_index(self.example_index + 1)
+        else:
+            if self.history_index < 0:
+                self.history = list(saved_plans(self.root))
+            if not self.history:
+                self._preview(None)
+                self._status(f"还没有保存的方案。按 {self.cap('sample')} 使用 35 项指标搭建。")
+                return
+            self.history_index = (self.history_index + 1) % len(self.history)
+            self._preview(self.history[self.history_index], f"本地 {self.history_index + 1}/{len(self.history)}")
+            self._status(f"已加载策略参数。按 {self.cap('check')} 回测，查看模拟结果。")
+
+    def _send_request(self):
+        prompt, model = self._fields()
+        if not prompt:
+            self._status("请先输入策略需求。", True)
+            return
+        key = self.query_one("#secret", Input)
+        token = key.value if self.provider == "deepseek" else ""
+        key.value = ""
+        self._preview(None)
+        self._start("正在请求策略参数…  Esc 可离开，已发送的请求可能继续处理。")
+        self._run(self.provider, prompt, model, token)
+
+    def _plan_action(self, mode):
+        if self.mode_name == "sample" and self._builder_fields() != self.applied_fields:
+            self._status("输入尚未应用，请先按 Enter 或点「应用」核对参数。", True)
+            return
+        if mode == "oos" or (mode == "check" and self.oos_only):
+            self._open_oos()
+        elif mode == "source":
+            self._toggle_source()
+        elif mode == "check":
+            self._check_plan()
+        elif mode == "save":
+            self._save_plan()
+        elif mode == "transfer" and not self.oos_only and self.plan.ema_periods:
+            fast, slow = self.plan.ema_periods
+            self.action_leave(StrategySpec("EMA 参数副本", fast, slow))
+
+    def _open_oos(self):
+        from hashlib import sha256
+        from .oos_ui import OOSScreen
+        origin = {}
+        if self.provider and self.sent_fields:
+            prompt, model = self.sent_fields
+            origin = {"model": model or self.provider,
+                      "prompt_sha256": sha256(prompt.encode()).hexdigest()}
+        self.app.push_screen(OOSScreen(self.plan, self.shortcuts, origin))
+
+    def _toggle_source(self):
+        source = self.query_one("#code", Static)
+        try:
+            content = self.plan.source() if not source.display else ""
+        except ValueError as exc:
+            self._status(str(exc), True)
+            return
+        source.update(content)
+        review = self.query_one("#review")
+        source.display = bool(content)
+        review.focus()
+        review.scroll_home(animate=False)
+        self._status(f"↑ ↓ 滚动阅读，{self.cap('source')} 收起。脚本由 35 指标本地引擎生成。"
+                     if source.display else "已收起源码。")
+
+    def _check_plan(self):
+        if self.replay_tape:
+            self._open_replay()
+            return
+        self.query_one("#results", Static).update("")
+        self.query_one("#code").display = False
+        self._start("正在用 NautilusTrader 回测并核对未来数据、账本费用和跨股票复现性…")
+        self._run(None, plan=self.plan)
+
+    def _save_plan(self):
+        try:
+            path = self.plan.save(self.root)
+        except ValueError as exc:
+            self._status(str(exc), True)
+            return
+        except OSError:
+            self._status("保存失败，请检查 workspace 目录权限和可用空间。", True)
+            return
+        self.history_index = -1
+        self._status("已保存到 workspace/agent_strategies/" + path.name)
 
     def _start(self, message):
         self.busy = True
@@ -442,11 +507,8 @@ class Assistant(ModalScreen):
             if provider:
                 result = agent.generate(provider, prompt, model, key)
             else:
-                from .agent_check import check
-                days = []
-                checks = []
-                summary = check(plan, self.store, self.sandbox_code, snapshots=days, checks=checks)
-                result = summary, tuple(days), tuple(checks)
+                from .agent_check import run_plan
+                result = run_plan(plan, self.store)
         except ValueError as exc:
             self.app.call_from_thread(self._finish, provider, None, str(exc))
         except Exception:
@@ -464,36 +526,29 @@ class Assistant(ModalScreen):
             self._preview(result, "Codex" if provider == "codex" else "DeepSeek")
             self._status(f"请核对规则与仓位，再按 {self.cap('check')} 回测。")
         else:
-            summary, self.replay_days, self.replay_checks = result
-            self.checked = True
+            summary, tape = result
+            try:
+                if self.save_run is not None:
+                    self.save_run(tape)
+                else:
+                    self.store.save_run(tape)
+            except (OSError, ValueError) as exc:
+                self._status(f"战绩保存失败，请重试。{exc}", True)
+                self._buttons()
+                return
+            self.replay_tape = tape
             self.query_one("#results", Static).update(
                 summary + "\n模拟起始资金 100 万元，含模拟费用与滑点。")
-            action = "应用策略" if self.sandbox_code else "保存策略"
-            replay_hint = f"{self.cap('check')} 重看回放    " if self.replay_days else ""
-            self._status(f"{replay_hint}{self.cap('save')} {action}")
+            self._status(f"已保存到战绩   {self.cap('check')} 重看回放   {self.cap('save')} 保存策略")
         self._buttons()
         if not provider and not error:
-            if self.replay_days:
-                self._open_replay()
-            else:
-                self._show_summary()
+            self._open_replay()
 
     def _open_replay(self):
-        from demo.demo_ashare import START_CASH, STOCKS
         from .assistant_replay import AssistantReplay
-        from .player import SPEEDS
 
-        if self.sandbox_code:
-            code = self.sandbox_code
-            market = ("sh" if code.startswith("6") else "sz") + code
-            name = dict(STOCKS).get(code, code)
-            speed = SPEEDS.index(32)
-        else:
-            market = self.store.market
-            name = self.store.name(market)
-            speed = self.store.speed
-        screen = AssistantReplay(self.plan, market, name, self.replay_days, START_CASH,
-                                 self.replay_checks, self.shortcuts, speed)
+        name = self.store.name(self.replay_tape.market)
+        screen = AssistantReplay(self.replay_tape, name, self.shortcuts, self.store.speed)
         self.app.push_screen(screen, self._show_summary)
 
     def _show_summary(self, _=None):

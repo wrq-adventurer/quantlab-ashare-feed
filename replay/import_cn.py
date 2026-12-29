@@ -8,10 +8,11 @@ from hashlib import sha256
 from io import StringIO
 from tempfile import TemporaryDirectory
 
-from .market import ROOT
+from . import ROOT
 from .series import CN, CST, Candle, aggregate, cn_folder, daily_window_start, original_limits
 from .stocks import fetch
-from .workspace import Result, TEMPLATES, write_json
+from .file_io import write_bytes, write_json
+from .results import Result, TEMPLATES
 from .tape import record
 
 SCALES = {"1d": 240, "5m": 5, "1m": 1}
@@ -78,7 +79,7 @@ def save_feed(folder, code, name, period, raw, bars, manifest):
         out.writerow([b.time.isoformat(), b.end.isoformat(), b.open, b.high, b.low, b.close, b.volume])
     payload = dest.getvalue().encode("ascii")
     filename = f"{code}-{period}.csv"
-    (folder / filename).write_bytes(payload)
+    write_bytes(folder / filename, payload)
     days = {b.time.date().isoformat() for b in bars}
     manifest[filename] = dict(name=name, code=code, period=period, url=url(code, period),
                               raw="raw/" + source_name(code, period), source_sha256=sha256(raw).hexdigest(),

@@ -4,7 +4,6 @@ from math import isfinite
 
 from .charts import (AXIS, ACTIVE, BASE, BOLD, GOLD, GREEN, LINE, MUTED, RED, TAG,
                      WHITE, chart, compact, indices, pair, price, txt)
-from .tape import START
 
 
 NAMES = {
@@ -158,7 +157,7 @@ def study_page(view):
     colors = (WHITE, "#6eb8ef", GOLD)
     readings = txt()
     digits = 2 if view.stock and item.digits == 5 else item.digits
-    for label, values, color in zip(item.labels.split(), series, colors):
+    for label, values, color in zip(item.display_labels, series, colors):
         n = values[p.cursor]
         value = compact(n, digits) if isfinite(n) else "预热"
         readings.append(f"{label} {value}  ", color)
@@ -175,46 +174,8 @@ def study_page(view):
     ys += [None] * (3 - len(ys))
     lines += chart(ys[0], height - top, secondary=ys[1], third=ys[2], study_digits=digits)
     lines.append(txt(("绿涨 / 红跌   指标只读，不改变交易信号", MUTED)))
-    if view.stock:
-        lines.append(txt((f"{view.symbol}  {bar.time:%Y-%m-%d %H:%M} → {bar.end:%m-%d %H:%M}  北京", BASE)))
-    else:
-        lines.append(txt((f"{view.symbol}  {p.frame.time:%Y-%m-%d %H:%M}  {view.zone}", BASE)))
+    lines.append(txt((f"{view.symbol}  {bar.time:%Y-%m-%d %H:%M} → {bar.end:%m-%d %H:%M}  {view.zone}", BASE)))
     for start_y, rows in ((7, top), (10 + top, height-top)):
         view.hits.append((view.left, view.left+cols, start_y, start_y+rows,
                           lambda x: p.seek(xs[x])))
-    return lines
-
-
-def stats_page(view):
-    p, f, w = view.p, view.f, view.w
-    frames = view.frames[:p.cursor+1]
-    outcomes = [fill.profit for j in p.tape.events[:p.event_count]
-                for fill in frames[j].fills if fill.closing]
-    wins = [v for v in outcomes if v > 0]
-    losses = [v for v in outcomes if v < 0]
-    n = len(outcomes)
-    def avg(values):
-        return f"{sum(values)/len(values):+,.2f}" if values else "—"
-    drawdown = min(x.drawdown for x in frames)
-    pct = min(x.drawdown/(START+x.pnl-x.drawdown) for x in frames)
-    exposure = sum(x.position != 0 for x in frames) / len(frames)
-    stats = [
-        ("当前权益", f"{START+f.pnl:,.2f}"),
-        ("累计盈亏", f"{f.pnl:+,.2f}"),
-        ("累计收益率", f"{f.pnl/START:+.3%}"),
-        ("最大回撤", f"{drawdown:,.2f}"),
-        ("最大回撤率", f"{pct:.3%}"),
-        ("持仓 K 线占比", f"{exposure:.1%}"),
-        ("平仓次数", f"{n}"),
-        ("盈利 / 亏损 / 持平", f"{len(wins)} / {len(losses)} / {n-len(wins)-len(losses)}"),
-        ("胜率", f"{len(wins)/n:.1%}" if n else "—"),
-        ("总盈利 / 总亏损绝对值", f"{sum(wins)/-sum(losses):.2f}" if losses else "—"),
-        ("平均每笔平仓盈亏", avg(outcomes)), ("平均盈利", avg(wins)), ("平均亏损", avg(losses)),
-        ("最大单笔盈利", f"{max(wins):+,}" if wins else "—"),
-        ("最大单笔亏损", f"{min(losses):+,}" if losses else "—"),
-    ]
-    lines = [pair(txt(("截至当前 K 线", BOLD)), txt((view.cash, BASE)), w), txt(("─"*w, LINE))]
-    for label, value in stats:
-        lines.append(pair(txt((label, MUTED)), txt((value, WHITE)), w))
-    lines.append(txt(("胜率按已平仓交易统计。按 End 看全程。", MUTED)))
     return lines

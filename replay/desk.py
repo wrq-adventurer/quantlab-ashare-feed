@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from .adjust import DESCRIPTIONS as ADJ_DESCRIPTIONS, MODES as ADJ_MODES
 from .agent_rules import Plan, saved_plans
 from .player import SPEEDS
 from .tape import StrategySpec
@@ -87,10 +88,13 @@ class Desk:
         if len(results) < 2:
             self.compare = [0, 0]
             return
-        a = results[0].spec
-        other = next((i for i, r in enumerate(results)
-                      if (r.spec.fast, r.spec.slow) != (a.fast, a.slow)), 1)
-        self.compare = [0, other]
+        a = results[0]
+        if a.is_plan:
+            other = next((i for i, r in enumerate(results[1:], 1) if r.is_plan and r.spec != a.spec), 1)
+        else:
+            other = next((i for i, r in enumerate(results[1:], 1) if not r.is_plan
+                          and (r.spec.fast, r.spec.slow) != (a.spec.fast, a.spec.slow)), 1)
+        self.compare = [other, 0] if results[0].is_plan and results[other].is_plan else [0, other]
 
     def notify(self, text, error=False):
         self.message, self.error = text, error
@@ -119,11 +123,31 @@ class Desk:
     @property
     def spec(self):
         selected = self.selection
-        if isinstance(selected, Result):
-            return selected.spec
-        if isinstance(selected, Plan):
-            return TEMPLATES[0]
-        return selected
+        selected = selected.spec if isinstance(selected, Result) else selected
+        return TEMPLATES[0] if isinstance(selected, Plan) else selected
+
+    @property
+    def selected_plan(self):
+        selected = self.selection
+        selected = selected.spec if isinstance(selected, Result) else selected
+        return selected if isinstance(selected, Plan) else None
+
+    @property
+    def difference_pair(self):
+        if self.tab == COMPARE and len(self.store.results) >= 2:
+            left, right = (self.store.results[i] for i in self.compare)
+            if left.is_plan and right.is_plan:
+                return left, right
+        if self.tab == HISTORY and self.items and self.selection.is_plan:
+            selected = self.selection
+            other = next((r for r in self.items if r.is_plan and r.spec != selected.spec
+                          and selected.dataset.startswith("equity:") and r.span == selected.span
+                          and r.dataset == selected.dataset
+                          and r.engine == selected.engine
+                          and r.coverage == selected.coverage), None)
+            if other:
+                return tuple(sorted((selected, other), key=lambda r: r.key))
+        return None
 
     def go(self, tab):
         if tab == STRATEGIES:
@@ -162,17 +186,24 @@ class Desk:
                     break
             self.compare[self.lane] = index
         elif self.tab == SETTINGS:
-            self.cursor = 1 - self.cursor
+            self.cursor = (self.cursor + direction) % 3
         elif self.items:
             self.cursor = (self.cursor + direction) % len(self.items)
 
     def setting(self, direction):
-        speed, warmup = self.store.speed, self.store.warmup
-        if self.cursor:
+        speed, warmup, adjust = self.store.speed, self.store.warmup, self.store.adjust
+        if self.cursor == 2:
+            idx = (ADJ_MODES.index(adjust) + direction) % len(ADJ_MODES)
+            adjust = ADJ_MODES[idx]
+            self.store.settings(speed, warmup, adjust=adjust)
+            self.auto_pair()
+            self.notify("已切换 A 股复权：" + ADJ_DESCRIPTIONS[adjust])
+            return
+        if self.cursor == 1:
             warmup = not warmup
         else:
             speed = (speed + direction) % len(SPEEDS)
-        self.store.settings(speed, warmup)
+        self.store.settings(speed, warmup, adjust=adjust)
         self.notify("已保存，下次打开回放时生效")
 
     def paste(self, text):
@@ -224,45 +255,22 @@ class Desk:
             if value == AGENT:
                 return "assistant"
             self.go(value)
-        elif self.assistant_available and key == "h":
-            return "hithink"
-        elif self.assistant_available and key == "f8":
-            self.notify(f"按 {self.shortcuts.label('desk', 'a')} 打开策略助手，确认策略后再保存")
-        elif self.assistant_available and (key in ("a", "6") or key in ASSISTANT_MODES):
-            return "assistant"
-        elif self.bulk:
-            if self.bulk_path is not None:
-                if key == "escape":
-                    self.bulk_path = None
-                elif key == "enter":
-                    path = self.bulk_path.strip().strip('"').strip("'")
-                    if not path:
-                        raise ValueError("请先输入本地 .qlpack 或 hsjday.zip 路径")
-                    self.bulk_path = None
-                    return BulkJob("load", path)
-                elif key == "backspace":
-                    self.bulk_path = self.bulk_path[:-1]
-                elif key == "ctrl+u":
-                    self.bulk_path = ""
-                elif value and value.isprintable():
-                    self.bulk_path = (self.bulk_path + value)[:1024]
-            elif key == "7":
-                self.go(SETTINGS)
-            elif key == "g":
-                return BulkJob("patch")
-            elif key == "d":
-                return BulkJob("online")
-            elif key == "i":
-                self.bulk_path = ""
-            elif key == "e":
-                return BulkJob("export")
-            elif key in ("s", "escape", "u"):
-                self.bulk = False
-                if key == "s":
-                    self.picker = Picker(self.store)
-            elif key == "q":
-                return "exit"
-        elif key == "escape":
+            return
+        if self.bulk and self.bulk_path is not None:
+            return self._bulk_path_command(key, value)
+        if self.assistant_available:
+            if key == "h":
+                return "hithink"
+            if key == "m":
+                return "hithink_hub"
+            if key == "f8":
+                self.notify(f"按 {self.shortcuts.label('desk', 'a')} 打开策略助手，确认策略后再保存")
+                return
+            if key in ("a", "6") or key in ASSISTANT_MODES:
+                return "assistant"
+        if self.bulk:
+            return self._bulk_command(key)
+        if key == "escape":
             if self.form or self.path is not None or self.help or self.timeline or self.picker:
                 self.form = self.path = self.timeline = self.picker = None
                 self.help = False
@@ -280,53 +288,104 @@ class Desk:
         elif self.help:
             self.help = False
         elif self.timeline:
-            if key in ("enter", "r"):
-                spec = self.spec
-                s = self.store
-                s.settings(s.speed, s.warmup, span=self.timeline.span())
-                self.timeline = None
-                if self.tab == HISTORY:
-                    self.go(STRATEGIES)
-                self.cursor = self.items.index(spec) if spec in self.items else 0
-                self.auto_pair()
-                self.notify(f"已应用 {s.span.label(s.market, s.root)}    {self.shortcuts.label('desk', 'r')} 运行")
-                if key == "r":
-                    return spec
-            else:
-                self.timeline.command(key, value)
+            return self._timeline_command(key, value)
         elif self.path is not None:
-            if key == "enter":
-                raw = self.path.strip().strip('"').strip("'")
-                self.edit(read_spec(Path(raw)), keep_name=True)
-                self.notify("配置已读取，确认后保存")
-            elif key == "backspace":
-                self.path = self.path[:-1]
-            elif key == "ctrl+u":
-                self.path = ""
-            elif value and value.isprintable():
-                self.path = (self.path + value)[:1024]
+            return self._import_command(key, value)
         elif self.form:
-            form = self.form
-            if key in ("save", "run"):
-                return self.save(key == "run")
-            if key == "field":
-                form.focus(value)
-            elif key in ("up", "shift+tab", "down", "tab"):
-                form.focus(form.field + (-1 if key in ("up", "shift+tab") else 1))
-            elif key in ("left", "right"):
-                form.change(-1 if key == "left" else 1)
-            elif key == "backspace":
-                setattr(form, form.attr, getattr(form, form.attr)[:-1])
-                form.fresh = False
-            elif key in ("delete", "ctrl+u"):
-                setattr(form, form.attr, "")
-                form.fresh = False
-            elif key == "enter":
-                return self.save(True)
-            elif key == "ctrl+s" or (form.field and key == "s"):
-                return self.save(False)
-            elif value and value.isprintable():
-                form.type_text(value)
+            return self._form_command(key, value)
+        else:
+            return self._desk_command(key, value)
+
+    @staticmethod
+    def _edit_path(path, key, value):
+        if key == "backspace":
+            return path[:-1]
+        if key == "ctrl+u":
+            return ""
+        if value and value.isprintable():
+            return (path + value)[:1024]
+        return path
+
+    def _bulk_path_command(self, key, value):
+        if key == "escape":
+            self.bulk_path = None
+        elif key == "enter":
+            path = self.bulk_path.strip().strip('"').strip("'")
+            if not path:
+                raise ValueError("请先输入本地 .qlpack 或 hsjday.zip 路径")
+            self.bulk_path = None
+            return BulkJob("load", path)
+        else:
+            self.bulk_path = self._edit_path(self.bulk_path, key, value)
+
+    def _bulk_command(self, key):
+        if key == "7":
+            self.go(SETTINGS)
+        elif key == "g":
+            return BulkJob("patch")
+        elif key == "d":
+            return BulkJob("online")
+        elif key == "i":
+            self.bulk_path = ""
+        elif key == "e":
+            return BulkJob("export")
+        elif key in ("s", "escape", "u"):
+            self.bulk = False
+            if key == "s":
+                self.picker = Picker(self.store)
+        elif key == "q":
+            return "exit"
+
+    def _timeline_command(self, key, value):
+        if key in ("enter", "r"):
+            spec = self.spec
+            s = self.store
+            s.settings(s.speed, s.warmup, span=self.timeline.span())
+            self.timeline = None
+            if self.tab == HISTORY:
+                self.go(STRATEGIES)
+            self.cursor = self.items.index(spec) if spec in self.items else 0
+            self.auto_pair()
+            self.notify(f"已应用 {s.span.label(s.market, s.root)}    {self.shortcuts.label('desk', 'r')} 运行")
+            if key == "r":
+                return spec
+        else:
+            self.timeline.command(key, value)
+
+    def _import_command(self, key, value):
+        if key == "enter":
+            raw = self.path.strip().strip('"').strip("'")
+            self.edit(read_spec(Path(raw)), keep_name=True)
+            self.notify("配置已读取，确认后保存")
+        else:
+            self.path = self._edit_path(self.path, key, value)
+
+    def _form_command(self, key, value):
+        form = self.form
+        if key in ("save", "run"):
+            return self.save(key == "run")
+        if key == "field":
+            form.focus(value)
+        elif key in ("up", "shift+tab", "down", "tab"):
+            form.focus(form.field + (-1 if key in ("up", "shift+tab") else 1))
+        elif key in ("left", "right"):
+            form.change(-1 if key == "left" else 1)
+        elif key == "backspace":
+            setattr(form, form.attr, getattr(form, form.attr)[:-1])
+            form.fresh = False
+        elif key in ("delete", "ctrl+u"):
+            setattr(form, form.attr, "")
+            form.fresh = False
+        elif key == "enter":
+            return self.save(True)
+        elif key == "ctrl+s" or (form.field and key == "s"):
+            return self.save(False)
+        elif value and value.isprintable():
+            form.type_text(value)
+
+    def _desk_command(self, key, value):
+        if key == "g":
+            return "global_market"
         elif key in ("s", "/"):
             self.picker = Picker(self.store)
         elif key in ("u", "ctrl+g"):
@@ -352,24 +411,26 @@ class Desk:
         elif key == "n":
             self.edit(TEMPLATES[0])
         elif key == "e":
-            if isinstance(self.selection, Plan):
-                return ("assistant_edit", self.selection)
+            if self.selected_plan:
+                return ("assistant_edit", self.selected_plan)
             self.edit(self.spec)
         elif key == "i":
             self.path = ""
         elif self.tab == AGENT and key == "enter":
             return "assistant"
         elif key == "r":
-            if isinstance(self.selection, Plan):
-                return self.selection
             if self.tab == HISTORY and self.items:
                 s = self.store
                 s.settings(s.speed, s.warmup, span=self.selection.span)
                 self.auto_pair()
-            return self.spec
+            return self.selected_plan or self.spec
         elif key == "demo":
             return TEMPLATES[0]
-        elif self.tab == DATA and key in ("left", "right", "up", "down", "market"):
+        else:
+            return self._page_command(key, value)
+
+    def _page_command(self, key, value):
+        if self.tab == DATA and key in ("left", "right", "up", "down", "market"):
             s = self.store
             choices = list(s.catalog)
             if key == "market":
@@ -386,6 +447,10 @@ class Desk:
             return self.command("enter")
         elif key == "lane":
             self.lane = value
+        elif self.tab in (COMPARE, HISTORY) and key in ("x", "plan_diff"):
+            if pair := self.difference_pair:
+                return ("plan_diff", pair)
+            self.notify("请选择两次 35 指标策略实验，再查看首笔成交差异。", True)
         elif self.tab == COMPARE and key in ("left", "right"):
             self.lane = 1 - self.lane
         elif self.tab == SETTINGS and key in ("left", "right", "enter", "option"):
