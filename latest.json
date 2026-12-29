@@ -73,12 +73,12 @@
   ],
   "adjustments": {
     "updated_at": "2026-12-29T12:08:07+08:00",
-    "stock_count": 5422,
-    "event_count": 57672,
+    "stock_count": 5446,
+    "event_count": 57973,
     "format": "assayer-cn-adj-v1",
     "price_date": "2026-12-28",
-    "size": 290053,
-    "sha256": "707fd5d28e71d54f4207baf6c757a1617f6468a2481189591497c92dca54e65a",
-    "file": "ashare-adjustments-707fd5d28e71d54f4207baf6c757a1617f6468a2481189591497c92dca54e65a.json.gz"
+    "size": 291516,
+    "sha256": "2fc511b2e0114717b88993a6cb3ca6c8d2b63ce5ebf8de059599535b3b12bf7d",
+    "file": "ashare-adjustments-2fc511b2e0114717b88993a6cb3ca6c8d2b63ce5ebf8de059599535b3b12bf7d.json.gz"
   }
 }
