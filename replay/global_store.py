@@ -2,7 +2,7 @@
 from collections import Counter
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from functools import lru_cache
 from hashlib import sha256
 from io import StringIO
@@ -442,7 +442,12 @@ def _df_to_bars(item, df, period="1d"):
             bars[start] = Candle(start, end, *_price_values(row))
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"{item.yf_symbol} {ts} 行情无效：{exc}") from exc
-    return [bars[t] for t in sorted(bars)]
+    ordered = [bars[t] for t in sorted(bars)]
+    if period == "1d":
+        while (len(ordered) >= 2 and ordered[0].volume == 0
+               and (ordered[1].time.date() - ordered[0].time.date()).days > 14):
+            ordered.pop(0)
+    return ordered
 
 
 def _preserves_coverage(root, code, period, previous, bars):
@@ -462,16 +467,17 @@ def _preserves_coverage(root, code, period, previous, bars):
         return True  # A corrupt cache can be rebuilt from a verified response.
     if not old:
         return True
-    old_end = rows[-1][:10]
-    end = bars[-1].time.date().isoformat().encode()
+    old_start = date.fromisoformat(rows[0][:10].decode("ascii"))
+    old_end = date.fromisoformat(rows[-1][:10].decode("ascii"))
+    start = bars[0].time.date()
+    end = bars[-1].time.date()
     if end < old_end:
         return False
-    start = bars[0].time.date().isoformat().encode()
-    if start > rows[0][:10]:
-        if end == old_end or len({b.time.date() for b in bars}) < len({row[:10] for row in rows}):
+    if start > old_start:
+        if end == old_end or (start - old_start).days > (end - old_end).days + 7:
             return False
     available = {b.time for b in bars}
-    return all(t in available for t in old if t.date() >= bars[0].time.date())
+    return all(t in available for t in old if t.date() >= start)
 
 
 @writer("global")

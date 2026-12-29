@@ -38,7 +38,7 @@ from .stocks import parse_directory
 PATCH_FORMAT = "quantlab-cn-patch-v1"
 FEED_FORMAT = "quantlab-cn-feed-v1"
 ENV_FEED_URL = "QUANTLAB_FEED_URL"
-_FEED_REPO = "ssh-adventurer123/quantlab-ashare-feed"
+_FEED_REPO = "wrq-adventurer/quantlab-ashare-feed"
 DEFAULT_FEED_URL = f"https://github.com/{_FEED_REPO}/releases/download/ashare-daily-feed/"
 _FEED_INDEX = f"https://raw.githubusercontent.com/{_FEED_REPO}/ashare-feed-index/latest.json"
 MAX_FEED_BYTES = 1_000_000
