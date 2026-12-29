@@ -5,10 +5,12 @@ import csv
 from datetime import date, timedelta
 import gzip
 from hashlib import sha256
+from http.client import HTTPException
 from io import StringIO
 import json
 from math import isfinite
 from pathlib import Path
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import zipfile
@@ -63,13 +65,26 @@ def _pack_observed_days(root: Path, pack: dict) -> set[str]:
     return days
 
 
-def _fetch_eastmoney_index(secid: str, start: str, end: str) -> dict[str, tuple[float, float]]:
+def _fetch_eastmoney_index(secid: str, start: str, end: str, *, retries: int = 4) -> dict[str, tuple[float, float]]:
     url = _EASTMONEY_KLINE.format(secid=secid, beg=start.replace("-", ""), end=end.replace("-", ""))
-    try:
-        with urlopen(Request(url, headers={"User-Agent": HTTP_USER_AGENT}), timeout=25) as resp:
-            doc = json.loads(resp.read(8_000_000))
-    except (HTTPError, URLError, OSError, ValueError) as exc:
-        raise ValueError(f"无法获取指数历史行情（{secid}）：{exc}") from None
+    headers = {
+        "User-Agent": HTTP_USER_AGENT,
+        "Referer": "https://quote.eastmoney.com/",
+        "Connection": "close",
+    }
+    doc = None
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        if attempt:
+            time.sleep(1.5 * attempt)
+        try:
+            with urlopen(Request(url, headers=headers), timeout=25) as resp:
+                doc = json.loads(resp.read(8_000_000))
+            break
+        except (HTTPError, URLError, HTTPException, OSError, ValueError) as exc:
+            last_exc = exc
+    if doc is None:
+        raise ValueError(f"无法获取指数历史行情（{secid}）：{last_exc}") from None
     klines = (doc.get("data") or {}).get("klines") or []
     out: dict[str, tuple[float, float]] = {}
     for row in klines:
@@ -234,6 +249,8 @@ def build_benchmarks_archive(
         need_em = bool(expected_set - set(merged)) or not ths
         em: dict[str, tuple[float, float]] = {}
         if need_em:
+            if i > 1:
+                time.sleep(0.8)
             try:
                 em = _fetch_eastmoney_index(secid, window_start, latest)
             except ValueError:
