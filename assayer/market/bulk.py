@@ -411,35 +411,36 @@ def stage_update(root, progress, stop):
         stage = Path(scratch)
         prepared = (stage / PACK).parent
         prepared.mkdir(parents=True)
-        references = ("suspensions.csv", "universe.csv")
-        for name in (*references, "calendar.csv"):
+        references = ("suspensions.csv", "universe.csv", "benchmarks.csv")
+        for name in ("suspensions.csv", "universe.csv", "calendar.csv"):
             if (folder / name).is_file():
                 link_or_copy(folder / name, prepared / name)
         yield stage
         check_cancel(stop)
         paths = (PACK, adjust.ADJ_FILE)
         files = {path.name: stage / path for path in paths if (stage / path).is_file()}
-        if not files:
-            return
         for name in references:
             dest, src = prepared / name, folder / name
             if dest.is_file() and (not src.exists() or dest.read_bytes() != src.read_bytes()):
                 files[name] = dest
-        for path in paths:
-            if path.name not in files and (root / path).is_file():
-                link_or_copy(root / path, stage / path)
-        if adjust.ADJ_FILE.name in files:
-            try:
-                previous = adjust.load(root)[0]
-            except ValueError:
-                previous = {}  # A valid archive can replace an unreadable local file.
-            adjust.check_history(previous, adjust.load(stage)[0], installed(stage)[1]["latest"])
-        if PACK.name in files:
-            report(prepared, *installed(stage))
-            for name in ("coverage.json", "coverage.csv"):
-                files[name] = prepared / name
-        update_examples(stage, progress)
-        files["examples.json"] = prepared / "examples.json"
+        if not files:
+            return
+        if PACK.name in files or adjust.ADJ_FILE.name in files:
+            for path in paths:
+                if path.name not in files and (root / path).is_file():
+                    link_or_copy(root / path, stage / path)
+            if adjust.ADJ_FILE.name in files:
+                try:
+                    previous = adjust.load(root)[0]
+                except ValueError:
+                    previous = {}  # A valid archive can replace an unreadable local file.
+                adjust.check_history(previous, adjust.load(stage)[0], installed(stage)[1]["latest"])
+            if PACK.name in files:
+                report(prepared, *installed(stage))
+                for name in ("coverage.json", "coverage.csv"):
+                    files[name] = prepared / name
+            update_examples(stage, progress)
+            files["examples.json"] = prepared / "examples.json"
         check_cancel(stop)
         publish(folder, files)
         cached_header.cache_clear()

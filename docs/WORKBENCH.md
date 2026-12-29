@@ -2,7 +2,7 @@
 
 **[严格样本外评估使用说明](OOS.md)** · A 股日线策略可在搭建器中打开「严格 OOS」，也可用 `assayer oos`（或 `python -m assayer --oos`） 直达隔离研究界面。需要先启动独立评估端。
 
-按[本地开发说明](../README.md)准备环境后，在项目根目录的 PowerShell 运行下列命令，或双击 `play.cmd`。建议用 120 列 × 36 行，最小尺寸为 68 列 × 23 行。
+按[本地开发说明](../README.md)准备环境后，在项目根目录双击 `play.cmd` 打开终端工作台，或双击 `web.cmd` 打开本地网页工作台（`http://127.0.0.1:8765`）。终端版建议用 120 列 × 36 行，最小尺寸为 68 列 × 23 行。
 
 ```powershell
 .\play.cmd
@@ -14,7 +14,7 @@
 
 | 按键 | 操作 |
 | --- | --- |
-| `G` | 已安装基线包后，检查并应用 A 股每日增量行情和复权因子，也可点击「每日更新」 |
+| `G` | 已安装基线包后，检查并应用 A 股每日增量行情、复权因子与五大市场基准指数（`benchmarks.csv`），也可点击「每日更新」 |
 | `H` | 打开同花顺 Financial API，测试连接、保存密钥或同步近 10 年全市场日线 |
 | `D` | 从[通达信](https://www.tdx.com.cn/article/vipdata.html)下载沪深京日线整包，用[巨潮资讯](https://www.cninfo.com.cn/new/snapshot/companyListCn)名录筛选 A 股并校验 |
 | `I` | 粘贴本地 `.qlpack` 路径并按 Enter，可断网导入。也支持原始 `hsjday.zip`，没有独立名录时需联网获取名录 |

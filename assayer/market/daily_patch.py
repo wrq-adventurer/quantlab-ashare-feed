@@ -28,7 +28,7 @@ import zipfile
 import numpy as np
 
 from .. import HTTP_USER_AGENT
-from . import adjust, bulk
+from . import adjust, bulk, references
 from ..core.file_io import read_json, write_bytes
 from .commit import snapshot, writer
 from .history import SessionCheck
@@ -48,6 +48,7 @@ MAX_FEED_BYTES = 1_000_000
 MAX_PATCH_BYTES = 20_000_000
 MAX_HEADER_BYTES = 256_000
 ADJ_FEED_NAME = "ashare-adjustments.json.gz"
+BENCH_FEED_NAME = "ashare-benchmarks.csv.gz"
 ROW_STRUCT = bulk.THS_ROW  # <6Q: day, open_c, high_c, low_c, close_c, volume
 
 
@@ -370,6 +371,28 @@ def _factor_asset(path, folder, latest, previous):
                         size=len(blob), sha256=digest)
 
 
+def _benchmark_asset(source, folder, latest, previous):
+    if callable(source):
+        prev_path = None
+        if isinstance(previous, dict) and previous.get("file"):
+            candidate = folder.parent / previous["file"]
+            if candidate.is_file():
+                prev_path = candidate
+        staged_raw = folder / BENCH_FEED_NAME
+        source(latest, staged_raw, prev_path)
+        blob = staged_raw.read_bytes()
+    else:
+        with Path(source).open("rb") as stream:
+            blob = stream.read(references.MAX_BENCH_BYTES + 1)
+    _, info = references.decode_benchmarks_archive(blob)
+    if info["end"] != latest:
+        raise ValueError(f"指数基准末日 {info['end']} 与行情末日 {latest} 不一致，已停止发布。")
+    digest = info["sha256"]
+    staged = folder / f"ashare-benchmarks-{digest}.csv.gz"
+    staged.write_bytes(blob)
+    return staged, dict(info, price_date=latest)
+
+
 def _commit_feed(index, doc, assets, flat, stop):
     """Assets are immutable. The only visible switch is the final manifest replace."""
     folder = index.parent if flat else index.parent / "patches"
@@ -396,7 +419,7 @@ def _commit_feed(index, doc, assets, flat, stop):
         raise
 
 
-def _publish(out_dir, baseline_pack, baseline_date, flat, stop, extract, adjustments, reference_root):
+def _publish(out_dir, baseline_pack, baseline_date, flat, stop, extract, adjustments, benchmarks, reference_root):
     bulk.check_cancel(stop)
     index = Path(out_dir) / "latest.json"
     index.parent.mkdir(parents=True, exist_ok=True)
@@ -419,8 +442,17 @@ def _publish(out_dir, baseline_pack, baseline_date, flat, stop, extract, adjustm
             doc["latest"] = delta.latest
         if adjustments is not None:
             asset, meta = _factor_asset(adjustments, folder, doc["latest"], doc.get("adjustments"))
-            assets.append((asset, meta))
-            doc["adjustments"] = meta
+            if delta is not None or (doc.get("adjustments") or {}).get("sha256") != meta["sha256"]:
+                assets.append((asset, meta))
+                doc["adjustments"] = meta
+        if benchmarks is not None:
+            existing_bench = doc.get("benchmarks")
+            need_bench = delta is not None or not isinstance(existing_bench, dict) or existing_bench.get("price_date") != doc["latest"]
+            if need_bench or not callable(benchmarks):
+                b_asset, b_meta = _benchmark_asset(benchmarks, folder, doc["latest"], existing_bench)
+                if delta is not None or (existing_bench or {}).get("sha256") != b_meta["sha256"]:
+                    assets.append((b_asset, b_meta))
+                    doc["benchmarks"] = b_meta
         if not assets and index.exists():
             return dict(doc, status="up_to_date")
         doc.pop("status", None)
@@ -429,21 +461,22 @@ def _publish(out_dir, baseline_pack, baseline_date, flat, stop, extract, adjustm
 
 
 def publish_feed(out_dir: Path, new_pack: Path, *, baseline_pack: Path | None = None,
-                 baseline_date: str = "", flat: bool = False, adjustments=None, reference_root=None,
-                 progress=bulk.silent, stop=None) -> dict:
+                 baseline_date: str = "", flat: bool = False, adjustments=None, benchmarks=None,
+                 reference_root=None, progress=bulk.silent, stop=None) -> dict:
     """Publish daily deltas extracted from a validated local pack."""
     return _publish(out_dir, baseline_pack, baseline_date, flat, stop,
-                    lambda after: _pack_delta(new_pack, after, progress, stop), adjustments, reference_root)
+                    lambda after: _pack_delta(new_pack, after, progress, stop),
+                    adjustments, benchmarks, reference_root)
 
 
 def publish_from_parquet(out_dir: Path, parquet_path: Path, directory: bytes, dir_date: str,
                          *, baseline_pack: Path | None = None, baseline_date: str = "",
-                         flat: bool = False, adjustments=None, reference_root=None,
-                         progress=bulk.silent, stop=None) -> dict:
+                         flat: bool = False, adjustments=None, benchmarks=None,
+                         reference_root=None, progress=bulk.silent, stop=None) -> dict:
     """Publish verified market resources with one final manifest switch."""
     return _publish(out_dir, baseline_pack, baseline_date, flat, stop,
                     lambda after: _parquet_delta(parquet_path, directory, dir_date, after, progress, stop),
-                    adjustments, reference_root)
+                    adjustments, benchmarks, reference_root)
 
 def _read_resource(location: str, rel: str, limit: int) -> bytes:
     loc = location.strip()
@@ -540,6 +573,35 @@ def _stage_adjustments(root, stage, loc, feed, progress, stop):
     return info if changed else None
 
 
+def _stage_benchmarks(root, stage, loc, feed, progress, stop):
+    if "benchmarks" not in feed:
+        return None
+    item = feed["benchmarks"]
+    if (not isinstance(item, dict) or not item.get("sha256") or not item.get("file")
+            or not item.get("csv_sha256")):
+        raise ValueError("指数基准清单无效。")
+    if item.get("price_date", feed["latest"]) != feed["latest"]:
+        raise ValueError("指数基准与行情截止日不一致，已停止更新。")
+    local_path = root / references.BENCH_FILE
+    if local_path.is_file():
+        try:
+            if sha256(local_path.read_bytes()).hexdigest() == item["csv_sha256"]:
+                return None
+        except OSError:
+            pass
+    bulk.check_cancel(stop)
+    progress("下载市场基准指数（沪深300等）", 0, 0)
+    blob = _download(loc, item, references.MAX_BENCH_BYTES)
+    raw_csv, info = references.decode_benchmarks_archive(blob)
+    if (item.get("format", references.BENCH_FORMAT) != references.BENCH_FORMAT
+            or info["csv_sha256"] != item["csv_sha256"]
+            or info["end"] != feed["latest"]
+            or any(item[k] != info[k] for k in ("rows", "start", "end", "size") if k in item)):
+        raise ValueError("指数基准内容与更新清单不一致。")
+    write_bytes(stage / references.BENCH_FILE, raw_csv)
+    return info
+
+
 @writer("ashares")
 def sync_from_feed(root: Path, feed_url: str | None = None,
                    *, progress=bulk.silent, stop=None) -> tuple[bool, str]:
@@ -597,10 +659,21 @@ def sync_from_feed(root: Path, feed_url: str | None = None,
             _merge(root, stage, current, downloaded, verify_after, progress, stop)
         bulk.check_cancel(stop)
         adj_info = _stage_adjustments(root, stage, loc, feed, progress, stop)
+        bulk.check_cancel(stop)
+        bench_info = _stage_benchmarks(root, stage, loc, feed, progress, stop)
 
+    extras = []
+    if adj_info:
+        extras.append("复权因子")
+    if bench_info:
+        extras.append("基准指数")
+    extra_note = f"并同步{'与'.join(extras)}" if extras else ""
     if needed:
-        adj_note = "并同步复权因子" if adj_info else ""
-        return True, f"已增量更新至 {remote_latest}{adj_note}（共拉取 {len(needed)} 个补丁，约 {total/1024:.0f} KB）"
+        return True, f"已增量更新至 {remote_latest}{extra_note}（共拉取 {len(needed)} 个补丁，约 {total/1024:.0f} KB）"
+    if adj_info and bench_info:
+        return True, f"已同步全市场复权因子与基准指数（{len(bench_info['indices'])} 条指数，行情截至 {local_latest}）"
     if adj_info:
         return True, f"已同步全市场复权因子（{adj_info['stock_count']:,} 股 · {adj_info['event_count']:,} 条，行情截至 {local_latest}）"
+    if bench_info:
+        return True, f"已同步市场基准指数（{len(bench_info['indices'])} 条指数 · {bench_info['rows']:,} 行，截至 {bench_info['end']}）"
     return False, f"已是最新行情（截至 {local_latest}）"

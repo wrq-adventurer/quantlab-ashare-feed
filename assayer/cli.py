@@ -10,6 +10,7 @@ _HELP = f"""{APP_NAME} {__version__} — A 股 / 港美股量化策略工作台�
 
 用法:
   assayer                           启动主终端工作台（等价于 assayer ui）
+  assayer web [args...]             启动本地网页工作台（127.0.0.1，需可选依赖 web）
   assayer assistant                 直接进入 35 指标策略搭建器
   assayer oos                       直接进入严格样本外（OOS）隔离研究界面
   assayer client <args...>          严格 OOS 公共客户端 CLI（list / verify / run / diff / submit / ...）
@@ -63,7 +64,7 @@ def sync_global(argv=None, *, prog: str = "assayer sync-global") -> int:
 
 
 def publish_ashare(argv=None, *, prog: str = "assayer publish-ashare") -> int:
-    from .market import adjust, bulk, daily_patch, hithink
+    from .market import adjust, bulk, daily_patch, hithink, references
 
     parser = argparse.ArgumentParser(
         prog=prog, description=f"{APP_NAME} 开发者 A 股每日增量发布工具",
@@ -75,10 +76,11 @@ def publish_ashare(argv=None, *, prog: str = "assayer publish-ashare") -> int:
     parser.add_argument("--flat", action="store_true", help="扁平输出到同一目录（适配 GitHub Releases 下载地址）")
     parser.add_argument("--from-pack", default="", help="直接从已有新 .qlpack 提取增量（不联网请求同花顺）")
     parser.add_argument("--adjustments", help="与 --from-pack 配套的本批次复权因子 .json.gz")
+    parser.add_argument("--benchmarks", help="与 --from-pack 配套的本批次基准指数 .csv.gz")
     parser.add_argument("--sync-local", action="store_true", help="发布完成后顺便把本机工作区也增量更新到最新")
     args = parser.parse_args(argv)
-    if args.adjustments and not args.from_pack:
-        parser.error("--adjustments 仅与 --from-pack 一起使用")
+    if (args.adjustments or args.benchmarks) and not args.from_pack:
+        parser.error("--adjustments / --benchmarks 仅与 --from-pack 一起使用")
 
     root = Path(args.workspace)
     out_dir = Path(args.out)
@@ -96,7 +98,8 @@ def publish_ashare(argv=None, *, prog: str = "assayer publish-ashare") -> int:
             if not new_pack.is_file():
                 print(f"错误：找不到新日线包 {new_pack}", file=sys.stderr)
                 return 1
-            doc = daily_patch.publish_feed(out_dir, new_pack, adjustments=args.adjustments, **options)
+            doc = daily_patch.publish_feed(out_dir, new_pack, adjustments=args.adjustments,
+                                           benchmarks=args.benchmarks, **options)
         else:
             key, source_label, _ = hithink.credentials()
             if not key:
@@ -112,11 +115,22 @@ def publish_ashare(argv=None, *, prog: str = "assayer publish-ashare") -> int:
             hithink.download_adjustments(adj_parquet, key, _print_progress, None, retries=3, retry_network=True)
             archive = Path(tmp) / daily_patch.ADJ_FEED_NAME
             adjust.build_from_parquet(adj_parquet, archive)
+
+            def _build_benchmarks(latest_day: str, dest: Path, prev: Path | None):
+                local_seed = root / references.BENCH_FILE
+                seed = prev if (prev and prev.is_file()) else (local_seed if local_seed.is_file() else None)
+                return references.build_benchmarks_archive(
+                    latest_day, dest, key=key, previous=seed, progress=_print_progress,
+                )
+
             doc = daily_patch.publish_from_parquet(out_dir, parquet, directory, dir_date,
-                                                   adjustments=archive, **options)
+                                                   adjustments=archive, benchmarks=_build_benchmarks, **options)
             adj_info = doc["adjustments"]
             print(f"  复权因子：{out_dir / adj_info['file']}（{adj_info['size'] / 1024:.1f} KB，"
                   f"{adj_info['stock_count']:,} 股 · {adj_info['event_count']:,} 条除权除息）")
+            if bench_info := doc.get("benchmarks"):
+                print(f"  基准指数：{out_dir / bench_info['file']}（{bench_info['size'] / 1024:.1f} KB，"
+                      f"{len(bench_info['indices'])} 条指数 · {bench_info['rows']:,} 行）")
         if doc.get("status") == "up_to_date":
             print(f"分发目录已是最新（截至 {doc['latest']}），无需生成新补丁。")
         else:
@@ -137,6 +151,9 @@ def _dispatch(command: str, rest: list[str]) -> int:
         from .ui.app import main as ui_main
         ui_main(rest)
         return 0
+    if command == "web":
+        from .web.server import main as web_main
+        return web_main(rest, prog="assayer web")
     if command == "assistant":
         from .ui.app import main as ui_main
         ui_main(["--assistant", *rest])

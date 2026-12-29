@@ -68,6 +68,11 @@ jobs:
               [[ "$previous" =~ ^ashare-adjustments(-[0-9a-f]{64})?\.json\.gz$ ]] || exit 1
               gh release download "$FEED_TAG" -p "$previous" -D feed
             fi
+            previous_bench=$(jq -r '.benchmarks.file // empty' feed/latest.json)
+            if [ -n "$previous_bench" ]; then
+              [[ "$previous_bench" =~ ^ashare-benchmarks-[0-9a-f]{64}\.csv\.gz$ ]] || exit 1
+              gh release download "$FEED_TAG" -p "$previous_bench" -D feed
+            fi
           fi
 
       - name: Fetch HiThink daily dump & build incremental patch
@@ -84,7 +89,7 @@ jobs:
           test -s feed/latest.json
           mkdir -p "$RUNNER_TEMP/verified"
           gh release view "$FEED_TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets"
-          for file in feed/ashare-*.qlpatch feed/ashare-adjustments-*.json.gz; do
+          for file in feed/ashare-*.qlpatch feed/ashare-adjustments-*.json.gz feed/ashare-benchmarks-*.csv.gz; do
             name=$(basename "$file")
             if ! grep -Fxq "$name" "$RUNNER_TEMP/assets"; then
               gh release upload "$FEED_TAG" "$file"

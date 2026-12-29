@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import csv
 from datetime import date, timedelta
+import gzip
+from hashlib import sha256
 from io import StringIO
 import json
 from math import isfinite
@@ -10,15 +12,20 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import zipfile
+import zlib
 
 from .. import HTTP_USER_AGENT
 from ..core.file_io import write_bytes
 from . import bulk, hithink, hithink_funds
 from .commit import writer
 from .history import History
+from .series import daily_window_start
 from .stocks import is_stock
-from .trading_days import calendar_flags, suspensions as load_suspensions
+from .trading_days import calendar_flags, iso_day, suspensions as load_suspensions
 
+BENCH_FILE = Path("market/ashares/benchmarks.csv")
+BENCH_FORMAT = "assayer-cn-benchmarks-v1"
+MAX_BENCH_BYTES = 5_000_000
 DEFAULT_BENCHMARKS: tuple[tuple[str, str], ...] = (
     ("000300.SH", "1.000300"),  # 沪深300（Assayer 默认市场基准）
     ("000001.SH", "1.000001"),  # 上证指数
@@ -120,6 +127,140 @@ def _csv_bytes(header: list[str], rows) -> bytes:
     for row in rows:
         out.writerow(row)
     return buf.getvalue().encode("utf-8")
+
+
+def parse_benchmarks_csv(raw_csv: bytes) -> tuple[dict[str, dict[str, tuple[float, float]]], dict]:
+    """Parse and strictly validate canonical benchmarks.csv bytes."""
+    if not raw_csv or len(raw_csv) > MAX_BENCH_BYTES * 4:
+        raise ValueError("指数基准表大小异常。")
+    try:
+        text = raw_csv.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("指数基准表编码无效。") from exc
+    reader = csv.reader(StringIO(text))
+    header = next(reader, None)
+    if header != ["date", "code", "open", "close"]:
+        raise ValueError("指数基准表表头无效。")
+    by_code: dict[str, dict[str, tuple[float, float]]] = {}
+    rows = 0
+    first = ""
+    last = ""
+    for line in reader:
+        if not line:
+            continue
+        if len(line) != 4:
+            raise ValueError("指数基准表字段数无效。")
+        day, code, op_s, cl_s = line
+        day = iso_day(day)
+        if not code or len(code) > 60 or not code.isprintable():
+            raise ValueError("指数基准表代码无效。")
+        try:
+            op, cl = float(op_s), float(cl_s)
+        except ValueError as exc:
+            raise ValueError("指数基准表点位数值无效。") from exc
+        if not (isfinite(op) and isfinite(cl) and op > 0 and cl > 0):
+            raise ValueError("指数基准表包含非正或无效点位。")
+        bucket = by_code.setdefault(code, {})
+        if day in bucket:
+            raise ValueError(f"指数基准表存在重复日期 {code} {day}。")
+        bucket[day] = (op, cl)
+        rows += 1
+        first = day if not first else min(first, day)
+        last = max(last, day)
+    if not rows or "000300.SH" not in by_code:
+        raise ValueError("指数基准表为空或缺少沪深300（000300.SH）。")
+    return by_code, {
+        "format": BENCH_FORMAT,
+        "indices": sorted(by_code),
+        "rows": rows,
+        "start": first,
+        "end": last,
+        "csv_sha256": sha256(raw_csv).hexdigest(),
+    }
+
+
+def decode_benchmarks_archive(blob: bytes) -> tuple[bytes, dict]:
+    """Decompress and validate a published ashare-benchmarks-*.csv.gz archive."""
+    if not blob or len(blob) > MAX_BENCH_BYTES:
+        raise ValueError("指数基准归档大小异常。")
+    try:
+        raw_csv = gzip.decompress(blob)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise ValueError("指数基准归档已损坏。") from exc
+    _, meta = parse_benchmarks_csv(raw_csv)
+    return raw_csv, dict(meta, size=len(blob), sha256=sha256(blob).hexdigest())
+
+
+def build_benchmarks_archive(
+    latest: str,
+    dest: Path,
+    *,
+    key: str = "",
+    start: str = "",
+    previous: Path | None = None,
+    progress=bulk.silent,
+) -> dict:
+    """Build deterministic gzipped 10-year 5-index benchmarks archive for daily feed publishing.
+
+    Merges previous archive (if provided) + Eastmoney 10y (when needed/reachable) + HiThink 5y
+    authoritative bars, cross-verifying overlaps and guaranteeing 100% XSHG session coverage.
+    """
+    latest = iso_day(latest)
+    window_start = iso_day(start) if start else daily_window_start(latest)
+    _, open_days = _xshg_sessions(window_start, latest)
+    expected_days = sorted(d for d in open_days if window_start <= d <= latest)
+    if not expected_days:
+        raise ValueError("指数基准日期区间内无有效 A 股开市日。")
+    expected_set = set(expected_days)
+
+    prev_map: dict[str, dict[str, tuple[float, float]]] = {}
+    if previous is not None and Path(previous).is_file():
+        raw_prev = Path(previous).read_bytes()
+        csv_prev = gzip.decompress(raw_prev) if Path(previous).suffix == ".gz" else raw_prev
+        prev_map, _ = parse_benchmarks_csv(csv_prev)
+
+    bench_rows: list[tuple[str, str, str, str]] = []
+    for i, (idx_code, secid) in enumerate(DEFAULT_BENCHMARKS, 1):
+        progress(f"同步并核验基准指数 ({idx_code})", i, len(DEFAULT_BENCHMARKS))
+        base = {d: v for d, v in prev_map.get(idx_code, {}).items() if d in expected_set}
+        ths: dict[str, tuple[float, float]] = {}
+        if key:
+            try:
+                ths = _fetch_hithink_index(key, idx_code, latest)
+            except hithink.ServiceError:
+                ths = {}
+        merged = {**base, **{d: v for d, v in ths.items() if d in expected_set}}
+        # Query Eastmoney when 10-year history has uncovered days (e.g., initial publish) or no key.
+        need_em = bool(expected_set - set(merged)) or not ths
+        em: dict[str, tuple[float, float]] = {}
+        if need_em:
+            try:
+                em = _fetch_eastmoney_index(secid, window_start, latest)
+            except ValueError:
+                if expected_set - set(merged):
+                    raise
+        if em and ths:
+            overlap = sorted(set(em) & set(ths) & expected_set)
+            if overlap:
+                max_diff = max(
+                    max(abs(em[d][0] - ths[d][0]), abs(em[d][1] - ths[d][1])) for d in overlap
+                )
+                if max_diff > 0.05:
+                    raise ValueError(f"{idx_code} 历史交叉核验超差（max_diff={max_diff:.4f}）")
+        merged = {**base, **{d: v for d, v in em.items() if d in expected_set}, **{d: v for d, v in ths.items() if d in expected_set}}
+        missing = sorted(expected_set - set(merged))
+        if missing:
+            raise ValueError(f"{idx_code} 缺少 {len(missing)} 个交易日点位（首缺 {missing[0]}）")
+        for day in expected_days:
+            o, c = merged[day]
+            bench_rows.append((day, idx_code, f"{o:.4f}", f"{c:.4f}"))
+
+    bench_rows.sort(key=lambda r: (r[0], r[1]))
+    raw_csv = _csv_bytes(["date", "code", "open", "close"], bench_rows)
+    blob = gzip.compress(raw_csv, compresslevel=6, mtime=0)
+    _, meta = decode_benchmarks_archive(blob)
+    write_bytes(Path(dest), blob)
+    return dict(meta, price_date=latest)
 
 
 @writer("ashares")

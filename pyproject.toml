@@ -21,6 +21,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+web = [
+    "fastapi==0.169.1",
+    "uvicorn==0.58.0",
+]
 mcp = [
     "mcp==1.27.1",
 ]
@@ -37,3 +41,6 @@ assayer = "assayer.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["assayer*"]
+
+[tool.setuptools.package-data]
+"assayer.web" = ["static/*", "static/**/*"]
