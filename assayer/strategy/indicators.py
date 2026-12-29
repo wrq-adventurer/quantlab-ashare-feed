@@ -1,7 +1,7 @@
 """Causal technical studies. Inputs always use the replay's own OHLCV."""
 from dataclasses import dataclass
 from math import isfinite
-from ..market.stocks import is_global_stock, is_stock
+from ..market.stocks import is_global_stock
 
 
 @dataclass(frozen=True)

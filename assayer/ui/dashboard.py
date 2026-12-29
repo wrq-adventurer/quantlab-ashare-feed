@@ -15,7 +15,6 @@ from .desk import AGENT, COMPARE, DATA, HISTORY, HOME, NAV, SETTINGS
 from ..market.global_market import is_hk, to_yf_symbol
 from .player import SPEEDS
 from ..market.series import limits, native
-from ..market.stocks import is_stock
 from .screen import keycap, money, rule
 from ..core.shortcuts import DEFAULTS
 from ..strategy.tape import GLOBAL_ORDER_SHARES

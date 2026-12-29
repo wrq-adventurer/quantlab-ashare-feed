@@ -8,7 +8,7 @@ from .charts import (
 from ..market.global_market import global_candles, to_yf_symbol
 from .screen import rule
 from ..market.series import cn_candles
-from ..market.stocks import FILTERS, is_global_stock, is_hk, is_stock, quantity
+from ..market.stocks import FILTERS, is_global_stock, is_hk, quantity
 
 
 def bulk_page(view):
