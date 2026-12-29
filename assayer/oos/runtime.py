@@ -176,10 +176,8 @@ def _invoke(files, executable, job):
     return data["result"]
 
 
-def preserve(vault, task, project=None, python=None):
+def preserve(vault, task, python=None):
     """Verify and rebind a replacement Python interpreter against the frozen task archive."""
-    if project is not None:
-        raise ValueError("任务结案时已归档源码，不能替换冻结源码。更换解释器仅需 --python")
     with vault._db() as db:
         manifest = _manifest(db, task)
         key, current_exe, image = _load(db, task, manifest)

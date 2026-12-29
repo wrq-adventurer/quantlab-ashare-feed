@@ -232,7 +232,7 @@ class History:
         return sorted(selected)
 
     def snapshot(self, as_of, index=None):
-        from ..strategy.diagnostics import fingerprint
+        from ..core.hashing import fingerprint
         members = self.members(as_of, index)
         return dict(as_of=as_of, index=index, source="events" if self.events else "coverage",
                     count=len(members), pool_id=fingerprint(members), members=members)

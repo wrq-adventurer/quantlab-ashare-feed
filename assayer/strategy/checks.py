@@ -5,7 +5,6 @@ import pandas as pd
 from nautilus_trader import __version__ as engine_version
 
 from ..market import adjust
-from ..oos import research_log
 from . import diagnostics, nautilus_ashare
 from ..market.bulk import market_snapshot
 from ..market.history import History
@@ -107,6 +106,7 @@ def check(plan, store, *, snapshots=None, checks=None, analysis=None):
         actions = [e for e in adjust.stock_events(root, symbol) if first <= e[0] <= last]
         if analysis is not None:
             analysis["dataset"] = store.dataset_for(span)
+    from ..oos import research_log
     with research_log.ordinary(root, plan, code, frame, adj_lbl,
                                raw=raw, actions=actions, references=references) as data:
         summary, details = check_frames(plan, code, frame, comparison, adj_lbl, references=references,

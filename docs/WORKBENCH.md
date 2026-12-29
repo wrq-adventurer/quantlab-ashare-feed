@@ -83,7 +83,7 @@
 | `Ctrl+U`、`Esc` | 清空搜索词、退出搜索 |
 | `Ctrl+R` | 从巨潮资讯更新股票名录，保留已下载的 K 线 |
 
-股票名录来自[巨潮资讯公司列表](https://www.cninfo.com.cn/new/snapshot/companyListCn)的[证券目录](https://www.cninfo.com.cn/new/data/szse_stock.json)。本机 2026-12-16 快照包含沪市 2,322 条、深市 2,913 条、北交所 361 条，合计 5,596 条。使用目录中首段 A 股记录，排除了其后的 B 股、存托凭证、历史代码和退市记录。名录用于检索，个股能否取得历史行情以下载结果为准。名录文件在 `workspace/market/cn/directory.json`，可离线搜索。
+股票名录来自[巨潮资讯公司列表](https://www.cninfo.com.cn/new/snapshot/companyListCn)的[证券目录](https://www.cninfo.com.cn/new/data/szse_stock.json)，覆盖沪市、深市、北交所全部在市 A 股，排除了 B 股、存托凭证、历史代码和退市记录。名录用于检索，个股能否取得历史行情以下载结果为准。名录文件保存在 `workspace/market/cn/directory.json`，支持离线搜索并可按 `Ctrl+R` 更新。
 
 已安装全市场包的股票直接读取本地日线。对尚未覆盖的股票或按 F 请求分钟数据时，程序按代码向新浪财经请求不复权历史日线、5 分钟线和 1 分钟线，保留北京时间今天之前的记录。仅保留能与日线核对开高低收和起止时刻的分时日期。分时源不可用时隐藏对应周期。日线下载或解析失败时保留原选择，可以重新按 `Enter` 重试。原始响应、校验清单及标准化行情按股票代码分开存放在 `workspace/market/cn/imports/`。
 
@@ -98,7 +98,7 @@
 
 ### A 股数据与回测口径
 
-本机在全市场日线之外还缓存了贵州茅台、平安银行、宁德时代、中芯国际和纬达光电的分钟行情。使用北京时间和不复权价格，行情不会自动更新。下表仅列出首批两个固定样本 [贵州茅台 SH600519](https://finance.sina.com.cn/realstock/company/sh600519/nc.shtml) 和 [平安银行 SZ000001](https://finance.sina.com.cn/realstock/company/sz000001/nc.shtml) 在新浪源的覆盖范围。全市场包启用后日线优先使用通达信历史数据，按 `T` 查看实际日期和可用周期。
+本机在全市场日线之外还缓存了贵州茅台、平安银行等样本的分钟行情，使用北京时间和不复权价格。下表列出首批两个固定样本 [贵州茅台 SH600519](https://finance.sina.com.cn/realstock/company/sh600519/nc.shtml) 和 [平安银行 SZ000001](https://finance.sina.com.cn/realstock/company/sz000001/nc.shtml) 在新浪源的覆盖范围。全市场包启用后日线优先使用已安装的全市场日线包（同花顺整包 / 每日增量或通达信整包），按 `T` 查看实际日期和可用周期。运行 `assayer sync-references` 可一键生成并核验 `calendar.csv`、`benchmarks.csv`、`universe.csv` 与 `suspensions.csv` 四张 A 股参考表。
 
 | 可选周期 | 每只股票的原始数据 | 覆盖范围（含首尾日） |
 | --- | --- | --- |

@@ -12,8 +12,6 @@ from .. import ROOT
 from .series import CN, CST, Candle, aggregate, cn_folder, daily_window_start, original_limits
 from .stocks import fetch
 from ..core.file_io import write_bytes, write_json
-from ..strategy.results import Result, TEMPLATES
-from ..strategy.tape import record
 
 SCALES = {"1d": 240, "5m": 5, "1m": 1}
 
@@ -140,6 +138,9 @@ def import_stock(root, stock, download=fetch):
 
 
 def main():
+    from ..strategy.results import Result, TEMPLATES
+    from ..strategy.tape import record
+
     folder = ROOT / "market" / "cn"
     manifest = {}
     for code, name in CN.items():

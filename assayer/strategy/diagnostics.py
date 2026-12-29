@@ -1,13 +1,13 @@
 """Comparable daily returns, parameter sensitivity and selection-bias diagnostics."""
 from dataclasses import replace
 from hashlib import sha256
-import json
 from math import exp, sqrt
 from statistics import NormalDist, median, stdev
 
 import numpy as np
 import pandas as pd
 
+from ..core.hashing import fingerprint
 from . import nautilus_ashare as engine
 from .rules import indicator_lines
 from .indicators import MA_TYPES, PARAM_LIMITS
@@ -31,11 +31,6 @@ def spark(values, width):
     low, high = min(values), max(values)
     return "".join("▁▂▃▄▅▆▇█"[round((v - low) * 7 / max(1, high - low))]
                    for v in np.asarray(values)[np.linspace(0, len(values) - 1, width).round().astype(int)])
-
-
-def fingerprint(data):
-    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return sha256(raw.encode()).hexdigest()
 
 
 def moments(curve, initial=engine.START_CASH):
