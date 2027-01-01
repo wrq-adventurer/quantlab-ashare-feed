@@ -1,8 +1,8 @@
 {
   "format": "quantlab-cn-feed-v1",
   "market": "ashare",
-  "latest": "2026-12-30",
-  "updated_at": "2026-12-31T01:27:20+08:00",
+  "latest": "2026-12-31",
+  "updated_at": "2027-01-02T01:52:00+08:00",
   "baseline": {
     "date": "2026-12-15"
   },
@@ -87,17 +87,26 @@
       "size": 209726,
       "sha256": "6fcb41fb1e6732412e48b815aa4f2f22e95ad3c9dc909352fd5b7fe63611b8eb",
       "file": "ashare-2026-12-30-6fcb41fb1e6732412e48b815aa4f2f22e95ad3c9dc909352fd5b7fe63611b8eb.qlpatch"
+    },
+    {
+      "date": "2026-12-31",
+      "from_date": "2026-12-30",
+      "stock_count": 5579,
+      "row_count": 5579,
+      "size": 209508,
+      "sha256": "81b06a5b1798c6c3778debd6f02097d8bf45e5b9cab1590179e79f1fd8855e61",
+      "file": "ashare-2026-12-31-81b06a5b1798c6c3778debd6f02097d8bf45e5b9cab1590179e79f1fd8855e61.qlpatch"
     }
   ],
   "adjustments": {
-    "updated_at": "2026-12-31T01:27:08+08:00",
+    "updated_at": "2027-01-02T01:51:48+08:00",
     "stock_count": 5447,
-    "event_count": 57980,
+    "event_count": 57985,
     "format": "assayer-cn-adj-v1",
-    "price_date": "2026-12-30",
-    "size": 291563,
-    "sha256": "f6b7750e9342cf235ed2ad2992956b3494892390d0201f348d6833fc01a47551",
-    "file": "ashare-adjustments-f6b7750e9342cf235ed2ad2992956b3494892390d0201f348d6833fc01a47551.json.gz"
+    "price_date": "2026-12-31",
+    "size": 291598,
+    "sha256": "6828f18c503369ee497953911608d3fa0bdbc1266dc6f05fcc30700e53d7de94",
+    "file": "ashare-adjustments-6828f18c503369ee497953911608d3fa0bdbc1266dc6f05fcc30700e53d7de94.json.gz"
   },
   "benchmarks": {
     "format": "assayer-cn-benchmarks-v1",
@@ -109,12 +118,12 @@
       "399006.SZ"
     ],
     "rows": 12140,
-    "start": "2016-12-30",
-    "end": "2026-12-30",
-    "csv_sha256": "6427f07b2f622574273730b48b692e209beb5792295d3951697217b699a6ccdf",
-    "size": 131208,
-    "sha256": "2b5065f5b60df5bc7d98f007abf3eb46a7287c6b7a44856a01a73754add31086",
-    "price_date": "2026-12-30",
-    "file": "ashare-benchmarks-2b5065f5b60df5bc7d98f007abf3eb46a7287c6b7a44856a01a73754add31086.csv.gz"
+    "start": "2017-01-03",
+    "end": "2026-12-31",
+    "csv_sha256": "049344d674c5b4912ee50cab308741ebb7605f5b59b565ba2f55b55eb2ee29f1",
+    "size": 131219,
+    "sha256": "34117f1d89baddc01381868b58a9bf433267e14ed45d384e2cde13fc755e19af",
+    "price_date": "2026-12-31",
+    "file": "ashare-benchmarks-34117f1d89baddc01381868b58a9bf433267e14ed45d384e2cde13fc755e19af.csv.gz"
   }
 }
